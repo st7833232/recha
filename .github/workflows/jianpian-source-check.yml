@@ -1,0 +1,32 @@
+name: Jianpian source checks
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'py/jianpian.py'
+      - 'tests/test_jianpian.py'
+      - 'wang-movie.json'
+      - '.github/workflows/jianpian-source-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m py_compile py/jianpian.py tests/test_jianpian.py
+      - run: python -m unittest discover -s tests -p test_jianpian.py -v
+      - run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          sites = json.loads(Path('wang-movie.json').read_text(encoding='utf-8'))['sites']
+          entries = [s for s in sites if s['key'] == '薦片']
+          assert len(entries) == 1
+          assert entries[0]['api'] == './py/jianpian.py'
+          assert 'jar' not in entries[0] and 'ext' not in entries[0]
+          PY

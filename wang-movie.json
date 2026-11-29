@@ -396,13 +396,11 @@
       "name": "🎯荐片",
       "key": "薦片",
       "type": 3,
-      "api": "csp_JPianAmns",
-      "jar": "./jar/aowu.jar",
+      "api": "./py/jianpian.py",
       "searchable": 1,
       "filterable": 1,
       "quickSearch": 1,
-      "changeable": 1,
-      "ext": "https://raw.githubusercontent.com/st7833232/tvbox/refs/heads/own/json/jianpian.json"
+      "changeable": 1
     },
     {
       "key": "py_jieyingshi",

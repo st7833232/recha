@@ -620,21 +620,67 @@ def _find_children(data: bytes, start: int, end: int, target: str):
     return out
 
 
+def _get_tenc_iv_size(data: bytes, stbl: dict) -> int:
+    stsd = _find_child(data, stbl["body"], stbl["end"], "stsd")
+    if not stsd:
+        return 8
+    count = struct.unpack_from(">I", data, stsd["body"] + 4)[0]
+    cur = stsd["body"] + 8
+    for _ in range(count):
+        entry = _read_box(data, cur, stsd["end"])
+        if not entry:
+            break
+        if entry["type"] in ("encv", "enca"):
+            hdr_sz = 78 if entry["type"] == "encv" else 28
+            sinf = _find_child(data, entry["body"] + hdr_sz, entry["end"], "sinf")
+            schi = _find_child(data, sinf["body"], sinf["end"], "schi") if sinf else None
+            tenc = _find_child(data, schi["body"], schi["end"], "tenc") if schi else None
+            if tenc and tenc["end"] >= tenc["body"] + 8:
+                iv_sz = data[tenc["body"] + 7]
+                if iv_sz in (8, 16):
+                    return iv_sz
+        cur = entry["end"]
+    return 8
+
+
+def _append_sample_spans(samples: list, data: bytes, pos: int, sample_off: int, sample_sz: int, iv_size: int, has_subsamples: bool):
+    iv = data[pos:pos + iv_size].ljust(16, b"\x00")
+    pos += iv_size
+    if has_subsamples:
+        sub_cnt = struct.unpack_from(">H", data, pos)[0]
+        pos += 2
+        cur, ctr_off = sample_off, 0
+        for _ in range(sub_cnt):
+            clear_b, prot_b = struct.unpack_from(">HI", data, pos)
+            pos += 6
+            cur += clear_b
+            if prot_b > 0:
+                samples.append((cur, cur + prot_b, iv, ctr_off))
+                cur += prot_b
+                ctr_off += prot_b
+    else:
+        samples.append((sample_off, sample_off + sample_sz, iv, 0))
+
+
 def _parse_cenc_track(data: bytes, trak: dict):
     mdia = _find_child(data, trak["body"], trak["end"], "mdia")
     minf = _find_child(data, mdia["body"], mdia["end"], "minf") if mdia else None
     stbl = _find_child(data, minf["body"], minf["end"], "stbl") if minf else None
     if not stbl:
-        return None
+        return []
     stsz = _find_child(data, stbl["body"], stbl["end"], "stsz")
     stsc = _find_child(data, stbl["body"], stbl["end"], "stsc")
     stco = _find_child(data, stbl["body"], stbl["end"], "stco")
     co64 = _find_child(data, stbl["body"], stbl["end"], "co64")
+    chunk_box = stco or co64
+    if not (stsz and stsc and chunk_box):
+        return []
+
+    senc = _find_child(data, stbl["body"], stbl["end"], "senc")
     saiz = _find_child(data, stbl["body"], stbl["end"], "saiz")
     saio = _find_child(data, stbl["body"], stbl["end"], "saio")
-    chunk_box = stco or co64
-    if not (stsz and stsc and chunk_box and saiz and saio):
-        return None
+    if not senc and not (saiz and saio):
+        return []
 
     sb = stsz["body"]
     sample_size, sample_count = struct.unpack_from(">II", data, sb + 4)
@@ -659,70 +705,138 @@ def _parse_cenc_track(data: bytes, trak: dict):
                 sel = cnt
         spc.append(sel)
 
+    sample_ranges = []
+    s_idx = 0
+    for c_idx, off in enumerate(offsets):
+        if s_idx >= sample_count:
+            break
+        for _ in range(spc[c_idx]):
+            if s_idx >= sample_count:
+                break
+            sz = sizes[s_idx]
+            sample_ranges.append((off, sz))
+            off += sz
+            s_idx += 1
+
+    iv_size = _get_tenc_iv_size(data, stbl)
+    samples = []
+
+    if senc:
+        senc_flags = int.from_bytes(data[senc["body"] + 1:senc["body"] + 4], "big")
+        senc_cnt = struct.unpack_from(">I", data, senc["body"] + 4)[0]
+        has_sub = bool(senc_flags & 2)
+        pos = senc["body"] + 8
+        if not has_sub and senc_cnt > 0 and (senc["end"] - pos) == senc_cnt * 16:
+            iv_size = 16
+        for i in range(min(senc_cnt, len(sample_ranges))):
+            if pos + iv_size > senc["end"]:
+                break
+            s_off, s_sz = sample_ranges[i]
+            if has_sub and pos + iv_size + 2 <= senc["end"]:
+                sub_cnt = struct.unpack_from(">H", data, pos + iv_size)[0]
+                if pos + iv_size + 2 + sub_cnt * 6 > senc["end"]:
+                    break
+            _append_sample_spans(samples, data, pos, s_off, s_sz, iv_size, has_sub)
+            if has_sub:
+                sub_cnt = struct.unpack_from(">H", data, pos + iv_size)[0]
+                pos += iv_size + 2 + sub_cnt * 6
+            else:
+                pos += iv_size
+        return samples
+
     szb = saiz["body"]
-    aux_def = data[szb + 4]
-    aux_cnt = struct.unpack_from(">I", data, szb + 5)[0]
-    aux_sizes = [aux_def] * aux_cnt if aux_def else list(data[szb + 9:szb + 9 + aux_cnt])
+    saiz_flags = int.from_bytes(data[szb + 1:szb + 4], "big")
+    sz_off = szb + 4 + (8 if (saiz_flags & 1) else 0)
+    aux_def = data[sz_off]
+    aux_cnt = struct.unpack_from(">I", data, sz_off + 1)[0]
+    aux_sizes = [aux_def] * aux_cnt if aux_def else list(data[sz_off + 5:sz_off + 5 + aux_cnt])
 
     sob = saio["body"]
     saio_ver = data[sob]
-    aux_off = struct.unpack_from(">Q" if saio_ver == 1 else ">I", data, sob + 8)[0]
-    return {"sizes": sizes, "offsets": offsets, "spc": spc, "aux_off": aux_off, "aux_sizes": aux_sizes, "count": sample_count}
+    saio_flags = int.from_bytes(data[sob + 1:sob + 4], "big")
+    so_off = sob + 4 + (8 if (saio_flags & 1) else 0)
+    aux_off = struct.unpack_from(">Q" if saio_ver == 1 else ">I", data, so_off + 4)[0]
+
+    aux_total = sum(max(s, iv_size) for s in aux_sizes)
+    if aux_off + aux_total > len(data):
+        return []
+    a_pos = aux_off
+    for i in range(min(len(aux_sizes), len(sample_ranges))):
+        s_off, s_sz = sample_ranges[i]
+        asz = max(aux_sizes[i], iv_size)
+        has_sub = asz > iv_size + 2
+        _append_sample_spans(samples, data, a_pos, s_off, s_sz, iv_size, has_sub)
+        a_pos += asz
+    return samples
+
+
+def _zero_box_to_free(header: bytearray, box: dict):
+    if box["end"] - box["offset"] >= 8:
+        header[box["offset"] + 4:box["offset"] + 8] = b"free"
+        header[box["body"]:box["end"]] = b"\x00" * (box["end"] - box["body"])
 
 
 def prepare_cenc_header(head: bytes, key: bytes | None, codec: str):
-    ftyp_size = struct.unpack_from(">I", head, 0)[0]
-    moov = _read_box(head, ftyp_size, len(head))
-    if not moov or moov["type"] != "moov":
+    cur, moov = 0, None
+    while cur + 8 <= len(head):
+        box = _read_box(head, cur, len(head))
+        if not box or box["size"] <= 0:
+            break
+        if box["type"] == "moov":
+            moov = box
+            break
+        cur = box["end"]
+    if not moov:
         raise ValueError("invalid MP4 moov")
+
     samples = []
     if key:
         for trak in _find_children(head, moov["body"], moov["end"], "trak"):
-            tr = _parse_cenc_track(head, trak)
-            if not tr:
-                continue
-            aux_total = sum(max(s, 8) for s in tr["aux_sizes"])
-            aux = head[tr["aux_off"]:tr["aux_off"] + aux_total]
-            s_idx, a_pos = 0, 0
-            for c_idx, off in enumerate(tr["offsets"]):
-                if s_idx >= tr["count"]:
-                    break
-                for _ in range(tr["spc"][c_idx]):
-                    if s_idx >= tr["count"]:
-                        break
-                    sz = tr["sizes"][s_idx]
-                    asz = max(tr["aux_sizes"][s_idx] if s_idx < len(tr["aux_sizes"]) else 8, 8)
-                    iv = aux[a_pos:a_pos + min(8, asz)].ljust(16, b"\x00")
-                    samples.append((off, off + sz, iv))
-                    off += sz
-                    s_idx += 1
-                    a_pos += asz
+            samples.extend(_parse_cenc_track(head, trak))
         samples.sort(key=lambda x: x[0])
 
     header = bytearray(head[:moov["end"]])
-    repl_v = b"avc1" if codec == "h264" else b"hvc1"
-    for src, dst in ((b"encv", repl_v), (b"enca", b"mp4a")):
-        pos = 0
-        while True:
-            idx = header.find(src, pos)
-            if idx < 0:
-                break
-            header[idx:idx + 4] = dst
-            pos = idx + 4
-    pos = 0
-    while True:
-        idx = header.find(b"sinf", pos)
-        if idx < 0:
-            break
-        if idx >= 4:
-            sz = struct.unpack_from(">I", header, idx - 4)[0]
-            end = idx - 4 + sz
-            if 8 <= sz < 50000 and end <= len(header):
-                header[idx:idx + 4] = b"free"
-                header[idx + 4:end] = b"\x00" * (end - idx - 4)
-                pos = end
-                continue
-        pos = idx + 4
+    fallback_v = b"avc1" if codec == "h264" else b"hvc1"
+
+    for trak in _find_children(head, moov["body"], moov["end"], "trak"):
+        mdia = _find_child(head, trak["body"], trak["end"], "mdia")
+        minf = _find_child(head, mdia["body"], mdia["end"], "minf") if mdia else None
+        stbl = _find_child(head, minf["body"], minf["end"], "stbl") if minf else None
+        if not stbl:
+            continue
+
+        stsd = _find_child(head, stbl["body"], stbl["end"], "stsd")
+        if stsd:
+            count = struct.unpack_from(">I", head, stsd["body"] + 4)[0]
+            e_cur = stsd["body"] + 8
+            for _ in range(count):
+                entry = _read_box(head, e_cur, stsd["end"])
+                if not entry:
+                    break
+                if entry["type"] in ("encv", "enca"):
+                    hdr_sz = 78 if entry["type"] == "encv" else 28
+                    sinf = _find_child(head, entry["body"] + hdr_sz, entry["end"], "sinf")
+                    if entry["type"] == "encv":
+                        frma = _find_child(head, sinf["body"], sinf["end"], "frma") if sinf else None
+                        if frma and frma["end"] - frma["body"] == 4:
+                            orig = head[frma["body"]:frma["end"]]
+                        elif _find_child(head, entry["body"] + hdr_sz, entry["end"], "avcC"):
+                            orig = b"avc1"
+                        elif _find_child(head, entry["body"] + hdr_sz, entry["end"], "hvcC"):
+                            orig = b"hvc1"
+                        else:
+                            orig = fallback_v
+                        header[entry["offset"] + 4:entry["offset"] + 8] = orig
+                    else:
+                        header[entry["offset"] + 4:entry["offset"] + 8] = b"mp4a"
+                    if sinf:
+                        _zero_box_to_free(header, sinf)
+                e_cur = entry["end"]
+
+        for box_name in ("senc", "saio", "saiz", "sgpd", "sbgp"):
+            for b in _find_children(head, stbl["body"], stbl["end"], box_name):
+                _zero_box_to_free(header, b)
+
     return bytes(header), samples
 
 
@@ -734,7 +848,7 @@ def decrypt_partial(data: bytes, start: int, key: bytes | None, header: bytes, s
         out[0:copy_end - start] = header[start:copy_end]
     if not key or not samples:
         return bytes(out)
-    for s_start, s_end, iv in samples:
+    for s_start, s_end, iv, ctr_off in samples:
         if s_end <= start:
             continue
         if s_start >= end:
@@ -743,7 +857,7 @@ def decrypt_partial(data: bytes, start: int, key: bytes | None, header: bytes, s
         o_end = min(end, s_end)
         if o_start >= o_end:
             continue
-        rel = o_start - s_start
+        rel = ctr_off + (o_start - s_start)
         block, skip = divmod(rel, 16)
         iv_int = (int.from_bytes(iv, "big") + block) & ((1 << 128) - 1)
         ctr = Counter.new(128, initial_value=iv_int)
@@ -1263,9 +1377,20 @@ class Spider(_BaseSpider):
                 cr = head_r.headers.get("Content-Range", "")
                 m = re.search(r"/(\d+)$", cr)
                 total = int(m.group(1)) if m else int(head_r.headers.get("Content-Length") or len(head))
-                ftyp_sz = struct.unpack_from(">I", head, 0)[0]
-                moov_sz = struct.unpack_from(">I", head, ftyp_sz)[0]
-                moov_end = ftyp_sz + moov_sz
+                cur, moov_end = 0, None
+                while cur + 8 <= len(head):
+                    b_sz = struct.unpack_from(">I", head, cur)[0]
+                    b_typ = head[cur + 4:cur + 8]
+                    if b_sz == 1 and cur + 16 <= len(head):
+                        b_sz = struct.unpack_from(">Q", head, cur + 8)[0]
+                    if b_sz < 8:
+                        break
+                    if b_typ == b"moov":
+                        moov_end = cur + b_sz
+                        break
+                    cur += b_sz
+                if not moov_end:
+                    raise ValueError("moov box not found in initial header")
                 if moov_end > len(head):
                     extra = requests.get(
                         stream["url"],

@@ -147,19 +147,29 @@ SEG_SIZE = 1024 * 1024
 DEFAULT_QUALITIES = ("1080P", "720P", "540P", "480P", "360P")
 
 
+def _item_dim(item: dict) -> int:
+    meta = item.get("video_meta") or {}
+    w = int(meta.get("vwidth") or item.get("vwidth") or 0)
+    h = int(meta.get("vheight") or item.get("vheight") or 0)
+    return min(w, h) if (w > 0 and h > 0) else (h or w)
+
+
 def _quality_label(item: dict) -> str:
-    h = int(item.get("vheight") or 0)
-    if h >= 1080:
+    meta = item.get("video_meta") or {}
+    dim = _item_dim(item)
+    if dim >= 1080:
         return "1080P"
-    if h >= 720:
+    if dim >= 720:
         return "720P"
-    if h >= 540:
+    if dim >= 540:
         return "540P"
-    if h >= 480:
+    if dim >= 480:
         return "480P"
-    if h > 0:
-        return f"{h}P"
-    d = str(item.get("definition") or "").upper()
+    if dim >= 360:
+        return "360P"
+    if dim > 0:
+        return f"{dim}P"
+    d = str(meta.get("definition") or item.get("definition") or "").upper()
     m = re.search(r"(\d{3,4})P?", d)
     return f"{m.group(1)}P" if m else "自動"
 
@@ -1108,45 +1118,48 @@ class Spider(_BaseSpider):
         if not re.fullmatch(r"\d+", sid):
             return {"list": []}
 
-        # 1. Try App video_detail/v1/ (ported from jackotom/hongguo-drama videoDetailRequest)
+        # 1. Try App video_detail/v1/ (with anonymous device rotation)
         title, pic, intro, remarks, raw_eps = "", "", "", "", []
-        try:
-            ident = self._get_identity()
-            vd_values = {
-                "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
-                "update_version_code": "74532", "manifest_version_code": "74532", "os": "android", "ssmix": "a",
-                "channel": "update_64", "device_platform": "android", "device_type": "25053RT47C",
-                "device_brand": "Redmi", "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
-                "host_abi": "arm64-v8a", "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
-            }
-            vd_payload = {
-                "series_id": sid,
-                "biz_param": {
-                    "caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
-                    "need_all_video_definition": False, "need_mp4_align": False, "source": 4, "video_id_type": 1,
-                },
-            }
-            res = None
-            for host in (READING_HOST, FQ_HOST_B):
-                try:
-                    res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312, timeout=8)
-                    if res and res.get("data", {}).get("video_data", {}).get("video_list"):
-                        break
-                except Exception:
-                    continue
-            vd = (res or {}).get("data", {}).get("video_data", {})
-            title = str(vd.get("series_title") or "")
-            pic = self._clean_url(vd.get("series_cover") or vd.get("cover_url"))
-            intro = str(vd.get("series_intro") or "")
-            cnt = vd.get("episode_cnt") or 0
-            remarks = str(vd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
-            for idx, ep in enumerate(vd.get("video_list") or [], 1):
-                vid = str(ep.get("vid") or "")
-                ep_num = ep.get("vid_index") or idx
-                if vid:
-                    raw_eps.append((ep_num, vid))
-        except Exception:
-            pass
+        for attempt in range(3):
+            try:
+                ident = self._get_identity(fresh=(attempt > 0))
+                vd_values = {
+                    "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
+                    "update_version_code": "74532", "manifest_version_code": "74532", "os": "android", "ssmix": "a",
+                    "channel": "update_64", "device_platform": "android", "device_type": "25053RT47C",
+                    "device_brand": "Redmi", "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
+                    "host_abi": "arm64-v8a", "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
+                }
+                vd_payload = {
+                    "series_id": sid,
+                    "biz_param": {
+                        "caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
+                        "need_all_video_definition": False, "need_mp4_align": False, "source": 4, "video_id_type": 1,
+                    },
+                }
+                res = None
+                for host in (READING_HOST, FQ_HOST_B):
+                    try:
+                        res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312, timeout=8)
+                        if res and res.get("data", {}).get("video_data", {}).get("video_list"):
+                            break
+                    except Exception:
+                        continue
+                vd = (res or {}).get("data", {}).get("video_data", {})
+                title = str(vd.get("series_title") or "")
+                pic = self._clean_url(vd.get("series_cover") or vd.get("cover_url"))
+                intro = str(vd.get("series_intro") or "")
+                cnt = vd.get("episode_cnt") or 0
+                remarks = str(vd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
+                for idx, ep in enumerate(vd.get("video_list") or [], 1):
+                    vid = str(ep.get("vid") or "")
+                    ep_num = ep.get("vid_index") or idx
+                    if vid:
+                        raw_eps.append((ep_num, vid))
+                if raw_eps:
+                    break
+            except Exception:
+                continue
 
         # 2. Fallback to hongguoduanju.com SSR (/detail and /player)
         is_web_only = False
@@ -1205,7 +1218,7 @@ class Spider(_BaseSpider):
 
     def _resolve_app_v5_list(self, vid: str, content_type: str = "1004") -> list:
         last_err = None
-        for attempt in range(2):
+        for attempt in range(4):
             ident = self._get_identity(fresh=(attempt > 0))
             open_pairs = {
                 "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
@@ -1257,21 +1270,27 @@ class Spider(_BaseSpider):
                     seed = base64.b64decode(seed_b64) if seed_b64 else b""
                     vlist = model.get("video_list") or {}
                     items = list(vlist.values()) if isinstance(vlist, dict) else list(vlist)
-                    items.sort(key=lambda x: int(x.get("vheight") or 0), reverse=True)
                     out = []
                     for item in items:
+                        meta = item.get("video_meta") or {}
+                        vtype = str(meta.get("vtype") or item.get("vtype") or "").lower()
+                        if vtype == "dash":
+                            continue
                         raw_url = self._clean_url(item.get("main_url") or item.get("backup_url_1") or item.get("backup_url"))
                         if not raw_url:
                             continue
                         url = decrypt_spade_url(raw_url, seed) if seed else raw_url
                         spade_a = item.get("spade_a") or (item.get("encrypt_info") or {}).get("spade_a")
                         key = derive_content_key(spade_a) if spade_a else None
-                        c_str = str(item.get("codec_type") or "").lower()
+                        c_str = str(meta.get("codec_type") or item.get("codec_type") or "").lower()
                         codec = "hevc" if any(k in c_str for k in ("hevc", "hvc", "hev", "265", "bytevc1")) else "h264"
-                        out.append({"url": url, "key": key, "codec": codec, "ua": V5_UA,
-                                    "quality": _quality_label(item), "height": int(item.get("vheight") or 0)})
+                        bitrate = int(meta.get("bitrate") or item.get("bitrate") or 0)
+                        out.append({
+                            "url": url, "key": key, "codec": codec, "ua": V5_UA,
+                            "quality": _quality_label(item), "height": _item_dim(item), "bitrate": bitrate,
+                        })
                     if out:
-                        out.sort(key=lambda x: x["height"], reverse=True)
+                        out.sort(key=lambda x: (x["key"] is None, x["height"], x["codec"] == "h264", x["bitrate"]), reverse=True)
                         return out
                 except Exception as exc:
                     last_err = exc

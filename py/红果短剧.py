@@ -825,51 +825,67 @@ class Spider(_BaseSpider):
         if not re.fullmatch(r"\d+", sid):
             return {"list": []}
 
-        # 1. Try App video_detail/v1/ for full episode list
+        # 1. Try App video_detail/v1/ (ported from jackotom/hongguo-drama videoDetailRequest)
         title, pic, intro, remarks, eps = "", "", "", "", []
         try:
             ident = self._get_identity()
-            res = self._v5_post(
-                f"{READING_HOST}/novel/player/video_detail/v1/",
-                {
-                    "aid": "8662", "app_name": "novelread", "version_code": "74332", "version_name": "7.4.3.32",
-                    "channel": "vivo_8662_64", "device_platform": "android", "device_type": "PGT-AN10",
-                    "os_version": "12", "update_version_code": "74332",
-                    "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
+            vd_values = {
+                "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
+                "update_version_code": "74532", "manifest_version_code": "74532", "os": "android", "ssmix": "a",
+                "channel": "update_64", "device_platform": "android", "device_type": "25053RT47C",
+                "device_brand": "Redmi", "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
+                "host_abi": "arm64-v8a", "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
+            }
+            vd_payload = {
+                "series_id": sid,
+                "biz_param": {
+                    "caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
+                    "need_all_video_definition": False, "need_mp4_align": False, "source": 4, "video_id_type": 1,
                 },
-                {
-                    "series_id": sid,
-                    "biz_param": {"caller_scene": "single_col", "detail_page_version": 0, "from_video_id": "",
-                                  "need_all_video_definition": False, "need_mp4_align": False, "source": 4, "video_id_type": 1},
-                },
-            )
-            vd = res.get("data", {}).get("video_data", {})
+            }
+            res = None
+            for host in (READING_HOST, FQ_HOST_B):
+                try:
+                    res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312)
+                    if res and res.get("data", {}).get("video_data", {}).get("video_list"):
+                        break
+                except Exception:
+                    continue
+            vd = (res or {}).get("data", {}).get("video_data", {})
             title = str(vd.get("series_title") or "")
-            pic = self._clean_url(vd.get("series_cover"))
+            pic = self._clean_url(vd.get("series_cover") or vd.get("cover_url"))
             intro = str(vd.get("series_intro") or "")
             cnt = vd.get("episode_cnt") or 0
             remarks = str(vd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
+            series_ctype = str(vd.get("content_type") or "1004")
             for idx, ep in enumerate(vd.get("video_list") or [], 1):
                 vid = str(ep.get("vid") or "")
                 ep_num = ep.get("vid_index") or idx
+                ep_ctype = str(ep.get("content_type") or series_ctype or "1004")
                 if vid:
-                    eps.append(f"第{ep_num}集${sid}:{vid}")
+                    eps.append(f"第{ep_num}集${sid}:{vid}:{ep_ctype}")
         except Exception:
             pass
 
-        # 2. Fallback to hongguoduanju.com SSR detail
+        # 2. Fallback to hongguoduanju.com SSR (/detail and /player)
         if not eps:
-            try:
-                data = self._router_data(f"{SITE}/detail?series_id={quote(sid)}")
-                sd = data.get("loaderData", {}).get("detail_page", {}).get("seriesDetail", {})
-                title = title or str(sd.get("series_name") or sd.get("series_title") or "")
-                pic = pic or self._clean_url(sd.get("series_cover"))
-                intro = intro or str(sd.get("series_intro") or "")
-                cnt = sd.get("episode_cnt") or 0
-                remarks = remarks or str(sd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
-                for idx, vid in enumerate(sd.get("vid_list") or [], 1):
-                    eps.append(f"第{idx}集${sid}:{vid}")
-            except Exception:
+            for web_url in (f"{SITE}/detail?series_id={quote(sid)}", f"{SITE}/player/{quote(sid)}"):
+                try:
+                    data = self._router_data(web_url)
+                    loader = data.get("loaderData", {})
+                    sd = (loader.get("detail_page") or {}).get("seriesDetail") or (loader.get("player_(id)/page") or {}).get("seriesDetail") or {}
+                    title = title or str(sd.get("series_name") or sd.get("series_title") or "")
+                    pic = pic or self._clean_url(sd.get("series_cover"))
+                    intro = intro or str(sd.get("series_intro") or "")
+                    cnt = sd.get("episode_cnt") or 0
+                    remarks = remarks or str(sd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
+                    for idx, vid in enumerate(sd.get("vid_list") or [], 1):
+                        eps.append(f"第{idx}集${sid}:{vid}:1004")
+                    if eps:
+                        break
+                except Exception:
+                    continue
+            if not eps:
                 return {"list": []}
 
         return {"list": [{
@@ -882,48 +898,68 @@ class Spider(_BaseSpider):
             "vod_play_url": "#".join(eps),
         }]}
 
-    def _resolve_app_v5(self, vid: str):
+    def _resolve_app_v5(self, vid: str, content_type: str = "1004"):
         ident = self._get_identity()
-        common = {
+        common_745 = {
             "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
             "update_version_code": "74532", "manifest_version_code": "74532", "os": "android", "ssmix": "a",
             "channel": "update_64", "device_platform": "android", "device_type": "25053RT47C",
             "device_brand": "Redmi", "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
             "host_abi": "arm64-v8a", "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
         }
-        biz = {
+        common_743 = {
+            "aid": "8662", "app_name": "novelread", "version_code": "74332", "version_name": "7.4.3.32",
+            "channel": "vivo_8662_64", "device_platform": "android", "device_type": "PGT-AN10",
+            "os_version": "12", "update_version_code": "74332",
+            "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
+        }
+        biz_preload = {
             "detail_page_version": 0, "device_level": 2, "disable_digg_stat": False,
             "disable_video_relate_book": False, "need_all_video_definition": True,
             "need_mp4_align": False, "use_os_player": False, "use_server_dns": False, "video_platform": 1024,
         }
+        biz_model = {
+            "detail_page_version": 0, "device_level": 3, "disable_digg_stat": False, "from_video_id": "",
+            "need_all_video_definition": True, "need_mp4_align": False, "source": 9,
+            "use_os_player": False, "use_server_dns": False, "video_platform": 3,
+        }
         routes = [
-            ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", common,
-             {"biz_param": biz, "mixed_video_id_map": {"1004": [vid]}, "dr_scene": "preload"}, 312),
+            ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", common_745,
+             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "preload"}, 312),
             ("get", f"{FQ_HOST_B}/reading/bookapi/video_tab/multi_video_model/v1/",
-             {**common, "video_id": vid, "video_id_type": "0", "device_level": "1",
+             {**common_743, "video_id": vid, "video_id_type": "0", "device_level": "1",
               "need_all_video_definition": "1", "need_mp4_align": "0", "use_os_player": "0",
               "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 123),
-            ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", common,
-             {"biz_param": biz, "mixed_video_id_map": {"1004": [vid]}, "dr_scene": "player"}, 123),
+            ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", common_743,
+             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 123),
+            ("post", f"{FQ_HOST_A}/novel/player/multi_video_model/player/v1", common_743,
+             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 123),
+            ("post", f"{FQ_HOST_A}/novel/player/video_model/v1/", common_743,
+             {"biz_param": biz_model, "content_type": int(content_type), "video_id": vid}, 123),
+            ("post", f"{READING_HOST}/novel/player/video_model/v1/", common_743,
+             {"biz_param": biz_model, "content_type": int(content_type), "video_id": vid}, 123),
         ]
         last_err = None
         for method, base, vals, payload, f21 in routes:
             try:
                 res = self._v5_post(base, vals, payload, f21) if method == "post" else self._v5_get(base, vals)
                 data = res.get("data") or {}
-                entry = data.get("1004", data).get(vid) if isinstance(data, dict) else None
-                if not isinstance(entry, dict):
-                    entry = data.get(vid, data) if isinstance(data, dict) else {}
-                model = entry.get("video_model")
+                entry = None
+                if isinstance(data, dict):
+                    bucket = data.get(content_type) or data.get("1004")
+                    if isinstance(bucket, dict):
+                        entry = bucket.get(vid)
+                    if not isinstance(entry, dict):
+                        entry = data.get(vid) or data
+                model = (entry or {}).get("video_model")
                 if isinstance(model, str):
                     model = json.loads(model)
                 if not isinstance(model, dict):
                     continue
-                seed_b64 = model.get("key_seed") or entry.get("key_seed") or ""
+                seed_b64 = model.get("key_seed") or (entry or {}).get("key_seed") or ""
                 seed = base64.b64decode(seed_b64) if seed_b64 else b""
                 vlist = model.get("video_list") or {}
                 items = list(vlist.values()) if isinstance(vlist, dict) else list(vlist)
-                # Prefer 1080p > 720p > 540p > 360p, h264/hevc
                 items.sort(key=lambda x: int(x.get("vheight") or 0), reverse=True)
                 for item in items:
                     raw_url = self._clean_url(item.get("main_url") or item.get("backup_url_1") or item.get("backup_url"))
@@ -940,8 +976,9 @@ class Spider(_BaseSpider):
 
     def playerContent(self, flag, id, vipFlags=None):
         parts = str(id or "").split(":")
-        vid = parts[-1]
         sid = parts[0] if len(parts) > 1 else ""
+        vid = parts[1] if len(parts) > 1 else parts[0]
+        content_type = parts[2] if len(parts) > 2 and parts[2].isdigit() else "1004"
         if re.fullmatch(r"v1_[A-Za-z0-9_-]{8,128}", vid):
             return {
                 "parse": 0,
@@ -975,7 +1012,7 @@ class Spider(_BaseSpider):
 
         # 3. App V5 + CENC localProxy
         try:
-            stream = self._resolve_app_v5(vid)
+            stream = self._resolve_app_v5(vid, content_type)
             if not stream["key"]:
                 return {"parse": 0, "url": stream["url"], "header": {"User-Agent": stream["ua"]}}
             self._streams[vid] = stream

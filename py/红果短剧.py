@@ -62,7 +62,7 @@ REGISTER_URLS = (
 
 WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 REGISTER_UA = "com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
-V5_UA = "okhttp/4.12.0"
+V5_UA = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
 
 REGISTER_SALT = bytes.fromhex(
     "4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db57177524"
@@ -238,6 +238,10 @@ def _proto(fields) -> bytes:
             n = int(val)
             zz = (-n * 2 - 1) if n < 0 else (n * 2)
             parts.append(_varint(tag * 8) + _varint(zz))
+        elif ftype == "float":
+            parts.append(_varint(tag * 8 + 5) + struct.pack("<f", float(val)))
+        elif ftype == "empty":
+            parts.append(_varint(tag * 8 + 2) + b"\x00")
         else:
             b = val if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8")
             if b:
@@ -434,30 +438,54 @@ def _helios(ts: int, _rand: bytes = b"") -> str:
 
 def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce_str: str,
             started_ms: int, values: dict | None = None) -> str:
+    """Port of openhongguo/internal/protocol/sign/medusa_v5.go (Status=369 real-device profile)."""
     f13 = _hash_f13(q_hash, b_hash, ts)
-    who = values or {}
     flags = b"\x00" * 8
-    device = _proto([
-        (1, 1, "sint"), (2, 2, "sint"), (3, "8662", "bytes"), (4, did, "bytes"),
-        (5, nonce_str, "bytes"), (6, "!noperm!", "bytes"), (12, "Asia/Shanghai,8", "bytes"),
-        (13, "zh_CN", "bytes"), (22, str(who.get("os_version", "12")), "bytes"),
-        (25, started_ms, "sint"), (30, str(who.get("device_type", "PGT-AN10")), "bytes"),
-        (31, "HONOR", "bytes"), (32, str(who.get("device_type", "PGT-AN10")), "bytes"), (34, "HONOR", "bytes"),
-    ])
-    ver_name = str(who.get("version_name", "7.4.3.32"))
+    unset_cnt = 694367
+    unset_int = -999999
+    not_set = "!notset!"
+
+    dev_fields = [(1, 1, "sint"), (3, "8662", "bytes"), (4, did, "bytes")]
+    for tag in range(5, 41):
+        if tag in (5, 6, 11, 12, 13, 15, 22) or 30 <= tag <= 37:
+            dev_fields.append((tag, not_set, "bytes"))
+        elif (7 <= tag <= 10) or tag == 14 or (23 <= tag <= 25) or tag in (27, 29, 38):
+            dev_fields.append((tag, unset_int, "sint"))
+        elif 16 <= tag <= 21:
+            dev_fields.append((tag, unset_int, "float"))
+        elif tag in (26, 28, 40):
+            dev_fields.append((tag, started_ms, "sint"))
+    device = _proto(dev_fields)
+
     env = _proto([
-        (6, "v04.10.03.04-bugfix", "bytes"), (8, str(who.get("channel", "vivo_8662_64")), "bytes"),
-        (12, device, "bytes"), (14, ver_name, "bytes"),
+        (6, "v04.10.03.04-bugfix", "bytes"),
+        (7, 4321, "sint"),
+        (8, "xiaomi_8662_64", "bytes"),
+        (12, device, "bytes"),
+        (13, b"", "empty"),
+        (14, not_set, "bytes"),
+        (15, 1234, "sint"),
+        (18, ts + 766353820, "sint"),
+        (19, ts + 16, "sint"),
+        (20, ts - 1072050540, "sint"),
     ])
+    counters = _proto([
+        (1, unset_cnt, "sint"), (2, unset_cnt, "sint"),
+        (3, unset_cnt, "sint"), (5, unset_cnt, "sint"),
+    ])
+    medusa_json = (
+        '{"cmr":16777216,"cmr2":16777216,"un_h":2398682137,"vpn":0,"sts":27,"kd":0,'
+        '"fkd":1963693275,"pd":1442983616,"lp":"2|520830913092|521433182354|2078052786776|1081701896",'
+        '"fl":"0|0|2523408538|2586339478|997724116|0|0|0|0|606600138","dyn":"","do":0,"tk":true}'
+    )
     r1 = struct.unpack("<I", os.urandom(4))[0]
     message = _proto([
         (1, V5_MAGIC, "bytes"), (2, 5, "sint"), (3, r1, "sint"), (4, "8662", "bytes"), (5, did, "bytes"),
-        (6, "646637794", "bytes"), (7, ver_name, "bytes"), (8, "v04.10.03-ml-android", "bytes"),
+        (6, "646637794", "bytes"), (8, "v04.10.03-ml-android", "bytes"),
         (9, 0x040A0300, "sint"), (10, flags, "bytes"), (12, ts, "sint"), (13, f13, "bytes"),
-        (14, q_hash[:6], "bytes"),
-        (15, _proto([(1, 1, "sint"), (2, 1, "sint"), (3, 1, "sint"), (5, 1, "sint")]), "bytes"),
-        (17, ts, "sint"), (20, "none", "bytes"), (21, int(field21), "sint"), (23, env, "bytes"),
-        (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}', "bytes"),
+        (14, q_hash[:6], "bytes"), (15, counters, "bytes"),
+        (17, ts, "sint"), (20, "none", "bytes"), (21, int(field21), "sint"),
+        (23, env, "bytes"), (24, medusa_json, "bytes"),
     ])
     nonce = struct.unpack("<I", os.urandom(4))[0]
     high = (nonce >> 16) & 255
@@ -478,7 +506,7 @@ def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce
     return base64.b64encode(bytes(prefix) + bytes([nonce & 255, (nonce >> 8) & 255, 0, 1]) + encrypted).decode("ascii")
 
 
-def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 377,
+def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 369,
             nonce: str = "", started_ms: int = 0):
     ts = int(now_ms // 1000)
     b_hash = hashlib.md5(body).digest() if body is not None else b"\x00" * 16
@@ -846,20 +874,33 @@ class Spider(_BaseSpider):
                     last_err = exc
             raise RuntimeError(f"裝置註冊失敗: {last_err}")
 
-    def _v5_post(self, url_base: str, values: dict, payload: dict, field21: int = 123) -> dict:
+    def _v5_post(self, url_base: str, values: dict, payload: dict, field21: int = 369, timeout: int = 4) -> dict:
         body = gzip.compress(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         url, hdrs = sign_v5(url_base, values, body, int(time.time() * 1000), field21, self._nonce, self._started_ms)
-        hdrs.update({"User-Agent": V5_UA, "Accept": "application/json",
-                     "Content-Type": "application/json; charset=utf-8", "Content-Encoding": "gzip"})
-        r = requests.post(url, data=body, headers=hdrs, timeout=10)
+        hdrs.update({
+            "User-Agent": V5_UA,
+            "Accept": "application/json; charset=utf-8,application/x-protobuf",
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Encoding": "gzip",
+            "x-ss-dp": "8662",
+            "lc": "101",
+            "x-xs-from-web": "0",
+        })
+        r = requests.post(url, data=body, headers=hdrs, timeout=timeout)
         if not r.text.strip():
             raise RuntimeError("上游回傳空正文（風控）")
         return r.json()
 
-    def _v5_get(self, url_base: str, values: dict) -> dict:
-        url, hdrs = sign_v5(url_base, values, None, int(time.time() * 1000), 123, self._nonce, self._started_ms)
-        hdrs.update({"User-Agent": V5_UA, "Accept": "application/json"})
-        r = requests.get(url, headers=hdrs, timeout=10)
+    def _v5_get(self, url_base: str, values: dict, timeout: int = 4) -> dict:
+        url, hdrs = sign_v5(url_base, values, None, int(time.time() * 1000), 369, self._nonce, self._started_ms)
+        hdrs.update({
+            "User-Agent": V5_UA,
+            "Accept": "application/json; charset=utf-8,application/x-protobuf",
+            "x-ss-dp": "8662",
+            "lc": "101",
+            "x-xs-from-web": "0",
+        })
+        r = requests.get(url, headers=hdrs, timeout=timeout)
         if not r.text.strip():
             raise RuntimeError("上游回傳空正文（風控）")
         return r.json()
@@ -974,7 +1015,7 @@ class Spider(_BaseSpider):
             res = None
             for host in (READING_HOST, FQ_HOST_B):
                 try:
-                    res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312)
+                    res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312, timeout=8)
                     if res and res.get("data", {}).get("video_data", {}).get("video_list"):
                         break
                 except Exception:
@@ -1050,44 +1091,35 @@ class Spider(_BaseSpider):
 
     def _resolve_app_v5_list(self, vid: str, content_type: str = "1004") -> list:
         ident = self._get_identity()
-        common_745 = {
-            "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
-            "update_version_code": "74532", "manifest_version_code": "74532", "os": "android", "ssmix": "a",
-            "channel": "update_64", "device_platform": "android", "device_type": "25053RT47C",
-            "device_brand": "Redmi", "os_version": "16", "os_api": "36", "ac": "wifi", "language": "zh",
-            "host_abi": "arm64-v8a", "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
+        open_pairs = {
+            "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
+            "channel": "update_64", "aid": "8662", "app_name": "novelread",
+            "version_code": "74332", "version_name": "7.4.3.32",
+            "manifest_version_code": "74332", "update_version_code": "74332",
+            "resolution": "1280*2772", "dpi": "520", "device_type": "25053RT47C", "device_brand": "Redmi",
+            "language": "zh", "os_api": "36", "os_version": "16", "ac": "wifi", "host_abi": "arm64-v8a",
+            "dragon_device_type": "phone", "pv_player": "74332", "compliance_status": "0",
+            "need_personal_recommend": "1", "player_so_load": "1", "is_android_pad_screen": "0",
+            "iid": ident["iid"], "device_id": ident["device_id"],
         }
-        common_743 = {
-            "aid": "8662", "app_name": "novelread", "version_code": "74332", "version_name": "7.4.3.32",
-            "channel": "vivo_8662_64", "device_platform": "android", "device_type": "PGT-AN10",
-            "os_version": "12", "update_version_code": "74332",
-            "iid": ident["iid"], "cdid": ident["cdid"], "device_id": ident["device_id"],
-        }
-        biz_preload = {
-            "detail_page_version": 0, "device_level": 2, "disable_digg_stat": False,
+        biz_open = {
+            "detail_page_version": 0, "device_level": 1, "disable_digg_stat": False,
             "disable_video_relate_book": False, "need_all_video_definition": True,
             "need_mp4_align": False, "use_os_player": False, "use_server_dns": False, "video_platform": 1024,
         }
-        biz_model = {
-            "detail_page_version": 0, "device_level": 3, "disable_digg_stat": False, "from_video_id": "",
-            "need_all_video_definition": True, "need_mp4_align": False, "source": 9,
-            "use_os_player": False, "use_server_dns": False, "video_platform": 3,
-        }
         routes = [
-            ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", common_745,
-             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "preload"}, 312),
-            ("get", f"{FQ_HOST_B}/reading/bookapi/video_tab/multi_video_model/v1/",
-             {**common_743, "video_id": vid, "video_id_type": "0", "device_level": "1",
+            ("post", f"{READING_HOST}/novel/player/multi_video_model/player/v1", open_pairs,
+             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+            ("post", f"{FQ_HOST_A}/novel/player/multi_video_model/player/v1", open_pairs,
+             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+            ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", open_pairs,
+             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+            ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", open_pairs,
+             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "preload"}, 369),
+            ("get", f"{READING_HOST}/reading/bookapi/video_tab/multi_video_model/v1/",
+             {**open_pairs, "video_id": vid, "video_id_type": "0", "device_level": "1",
               "need_all_video_definition": "1", "need_mp4_align": "0", "use_os_player": "0",
-              "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 123),
-            ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", common_743,
-             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 123),
-            ("post", f"{FQ_HOST_A}/novel/player/multi_video_model/player/v1", common_743,
-             {"biz_param": biz_preload, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 123),
-            ("post", f"{FQ_HOST_A}/novel/player/video_model/v1/", common_743,
-             {"biz_param": biz_model, "content_type": int(content_type), "video_id": vid}, 123),
-            ("post", f"{READING_HOST}/novel/player/video_model/v1/", common_743,
-             {"biz_param": biz_model, "content_type": int(content_type), "video_id": vid}, 123),
+              "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 369),
         ]
         last_err = None
         for method, base, vals, payload, f21 in routes:

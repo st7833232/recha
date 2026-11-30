@@ -144,6 +144,29 @@ CATEGORY_FILTERS = [
 ]
 
 SEG_SIZE = 1024 * 1024
+DEFAULT_QUALITIES = ("1080P", "720P", "540P", "480P", "360P")
+
+
+def _quality_label(item: dict) -> str:
+    h = int(item.get("vheight") or 0)
+    if h >= 1080:
+        return "1080P"
+    if h >= 720:
+        return "720P"
+    if h >= 540:
+        return "540P"
+    if h >= 480:
+        return "480P"
+    if h > 0:
+        return f"{h}P"
+    d = str(item.get("definition") or "").upper()
+    m = re.search(r"(\d{3,4})P?", d)
+    return f"{m.group(1)}P" if m else "自動"
+
+
+def _quality_score(label: str) -> int:
+    m = re.search(r"(\d{3,4})", str(label or ""))
+    return int(m.group(1)) if m else 0
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +271,10 @@ def _sum_md5(data: bytes) -> int:
     return ((chk | 4) ^ 0x1000000) & 0xFFFFFFFF
 
 
+def _xor_bytes(a: bytes, b: bytes) -> bytes:
+    return bytes(x ^ y for x, y in zip(a, b))
+
+
 def _hash_f13(q_hash: bytes, b_hash: bytes, ts: int) -> bytes:
     seed = 0x9D4A97C2
     count = (seed + ts) & 0xFFFFFFFF
@@ -263,94 +290,195 @@ def _hash_f13(q_hash: bytes, b_hash: bytes, ts: int) -> bytes:
             + (_rol32(x, 14) ^ _rol32(x, 25) ^ (x >> 3))
             + (_rol32(y, 13) ^ _rol32(y, 15) ^ (y >> 10))
         ) & 0xFFFFFFFF)
-    state = [_ror32(v, count) for v in (
+    initial = [_ror32(v, count) for v in (
         0x7ABA4FC8, 0x67166507, 0x6403FA00, 0x340F512F, 984304912, 3005047866, 2874125293, 2152413264
     )]
+    state = list(initial)
     for i in range(96):
         base = seed + i
         n1 = ((state[4] ^ state[0]) & state[1]) ^ state[4]
         n2 = _rol32(state[1], 26) ^ _rol32(state[1], 21) ^ _rol32(state[1], 7)
         n4 = (sched[base & 127] + n1 + n2 + table[base & 63] + state[6]) & 0xFFFFFFFF
-        n3 = (_rol32(state[3], 30) ^ _rol32(state[3], 19) ^ _rol32(state[3], 10)) + ((state[2] & state[3]) ^ (state[0] & (state[2] ^ state[3])))
-        state[6] = state[5]
-        state[5] = state[4]
-        state[4] = state[2]
-        state[2] = (n4 + state[7]) & 0xFFFFFFFF
-        state[7] = state[0]
-        state[0] = state[3]
-        state[3] = state[1]
-        state[1] = (n4 + n3) & 0xFFFFFFFF
-    out = bytearray(16)
-    for i in range(4):
-        struct.pack_into("<I", out, i * 4, state[i * 2] ^ state[i * 2 + 1])
-    return bytes(out)
+        n5 = _rol32(state[3], 30) ^ _rol32(state[3], 19) ^ _rol32(state[3], 10)
+        n6 = (state[3] & state[5]) | ((state[3] | state[5]) & state[2])
+        old = state[7]
+        state = [state[7]] + state[:7]
+        state[7] = (n5 + n6 + n4) & 0xFFFFFFFF
+        state[0] = (old + n4) & 0xFFFFFFFF
+    output = b"".join(struct.pack(">I", (state[i] + initial[i]) & 0xFFFFFFFF) for i in range(8))
+    folded = _xor_bytes(output[:16], output[16:])
+    return folded + struct.pack("<I", _sum_md5(folded) | 0x20)
 
 
-def _v5_medusa_aes(data: bytes, key: bytes) -> bytes:
-    padded = bytearray(data)
-    while len(padded) % 8 != 0:
-        padded.append(0)
-    k = struct.unpack("<4I", key)
-    out = bytearray()
-    for off in range(0, len(padded), 8):
-        v0, v1 = struct.unpack("<2I", padded[off:off + 8])
-        delta, s = 0x777B8B95, 0
-        for _ in range(32):
-            v0 = (v0 + ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (s + k[s & 3]))) & 0xFFFFFFFF
-            s = (s + delta) & 0xFFFFFFFF
-            v1 = (v1 + ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (s + k[(s >> 11) & 3]))) & 0xFFFFFFFF
-        out.extend(struct.pack("<2I", v0, v1))
-    return bytes(out)
+class _CarrierV5:
+    def __init__(self, key: bytes, ts: int):
+        word = ts & 3
+        self.box = V5_SBOX[word * 256:(word + 1) * 256]
+        self.con = ([2, 0, 3, 1], [1, 3, 2, 0], [3, 2, 1, 0], [2, 3, 1, 0])[word]
+        self.order = (
+            [0, 9, 14, 15, 4, 13, 2, 7, 8, 1, 6, 3, 12, 5, 10, 11],
+            [0, 9, 14, 11, 4, 13, 2, 3, 8, 1, 6, 15, 12, 5, 10, 7],
+            [0, 9, 14, 3, 4, 13, 2, 15, 8, 1, 6, 11, 12, 5, 10, 7],
+            [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
+        )[word]
+        initial = (0xBBB5DE72, 0xD4638D5B, 0x92A5F73B, 0x89F8A1C9)[word]
+        expanded = bytearray(_xor_bytes(struct.pack("<I", initial) * 4, key) + b"\x00" * 32)
+        rounds = 8
+        for i in range(4, 12):
+            at = 4 * (i - 1)
+            a, b, c, d = expanded[at], expanded[at + 1], expanded[at + 2], expanded[at + 3]
+            if (i & 3) == 0:
+                temp = ((initial >> (rounds & 24)) ^ self.box[b]) & 255
+                b, c, d, a = self.box[c], self.box[d], self.box[a], temp
+            rounds += 2
+            expanded[at + 4] = a ^ expanded[at - 12]
+            expanded[at + 5] = b ^ expanded[at - 11]
+            expanded[at + 6] = c ^ expanded[at - 10]
+            expanded[at + 7] = d ^ expanded[at - 9]
+        self.keys = [bytes(expanded[i * 4:i * 4 + 4]) for i in range(12)]
+
+    def _block(self, value: bytes) -> bytes:
+        rows = [list(value[i * 4:i * 4 + 4]) for i in range(4)]
+
+        def add(off: int):
+            for i in range(4):
+                for j in range(4):
+                    rows[i][j] ^= self.keys[off + i][self.con[j]]
+
+        add(0)
+        for rnd in (1, 2):
+            before = [[self.box[v] for v in row] for row in rows]
+            flat = [v for idx in self.con for v in before[idx]]
+            rows = [[flat[at] for at in self.order[i * 4:i * 4 + 4]] for i in range(4)]
+            if rnd == 1:
+                rows = [[row[at] for at in self.con] for row in rows]
+                for i in range(4):
+                    t = rows[0][i] ^ rows[1][i] ^ rows[2][i] ^ rows[3][i]
+                    u = rows[0][i]
+                    for r_idx, nxt in ((0, rows[0][i] ^ rows[1][i]), (1, rows[1][i] ^ rows[2][i]),
+                                       (2, rows[2][i] ^ rows[3][i]), (3, rows[3][i] ^ u)):
+                        xt = ((nxt << 1) ^ (0x1B if (nxt & 128) else 0)) & 255
+                        rows[r_idx][i] ^= t ^ xt
+            add(rnd * 4)
+        for i in range(4):
+            for j in range(4):
+                rows[i][j] ^= self.keys[4 + i][j]
+        return bytes(v for row in rows for v in row)
+
+    def encrypt(self, source: bytes, iv: bytes) -> bytes:
+        wire = (6, 5, 3, 4, 2, 7, 1, 0)
+        compact = (1, 7, 3, 6, 2, 0, 4, 5)
+        pt = bytearray(32)
+        for i in range(31):
+            for j in range(8):
+                pt[i] |= ((source[i * 8 + j] >> wire[j]) & 1) << compact[j]
+        pt[31] = 1
+        first = self._block(_xor_bytes(bytes(pt[:16]), iv))
+        key = first + self._block(_xor_bytes(bytes(pt[16:]), first))
+        out = bytearray(source)
+        for i in range(31):
+            for j in range(8):
+                at = i * 8 + j
+                out[at] = (out[at] & ~(1 << wire[j])) | (((key[i] >> compact[j]) & 1) << wire[j])
+        return bytes(key[31:]) + bytes(out)
 
 
-def _helios(ts: int, rand_bytes: bytes) -> str:
-    seed = rand_bytes + struct.pack("<I", ts & 0xFFFFFFFF)
-    body = bytearray(bytes.fromhex("33c79e6500000100") + seed + b"\x00" * 10 + V5_MAGIC)
-    body[28] = sum(body[:28]) & 0xFF
-    h = hashlib.md5(bytes(body) + V5_SIGN_KEY).digest()
-    body[29:38] = h[:9]
-    body[39] = 0x4E
-    key = hashlib.md5(seed).digest()
-    enc = bytes(V5_SBOX[body[i] ^ key[i % 16]] for i in range(40))
-    return base64.b64encode(seed + enc).decode("ascii")
+def _xmxor(data: bytes, key: bytes) -> bytes:
+    n = len(data)
+    enc = bytearray(n)
+    for i in range(n):
+        at = (i * 4) & 28
+        d0, d1 = key[at], key[at + 1]
+        val = (~((((data[i] << 4) | (data[i] >> 4)) & 255) + d0)) ^ d1
+        val = (((val & 255) << 3) | ((val & 255) >> 5)) & 255
+        enc[n - i - 1] = (~(((val + d1) & 255) ^ d0)) & 255
+    last = enc[-1] ^ enc[-2]
+    first = enc[0]
+    enc[0] = ((~last & 0xFF) + first) & 255
+    enc[1] = ((enc[0] ^ enc[-1] ^ 254) + enc[1]) & 255
+    enc[2] = (enc[2] + ((last - first) ^ (((enc[1] << 3) | (enc[1] >> 5)) & 255) ^ 2)) & 255
+    for i in range(n - 4):
+        tmp = (((enc[i + 2] << 3) | (enc[i + 2] >> 5)) & 255) ^ enc[i + 1] ^ (i + 3)
+        enc[i + 3] = ((~tmp & 0xFF) + enc[i + 3]) & 255
+    enc[-1] ^= enc[-2]
+    enc[0] = ((enc[0] ^ enc[1]) + sum(enc[1:])) & 255
+    return bytes(enc)
 
 
-def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce: str, started_ms: int) -> str:
-    digest = _hash_f13(q_hash, b_hash, ts)
-    inner = _proto([
-        (1, b"\x00", "bytes"), (2, b"\x00\x00\x00\x00", "bytes"),
-        (3, b"0", "bytes"), (4, nonce, "bytes"),
-        (5, b"\x00\x00\x00\x00", "bytes"), (6, b"443", "bytes"),
-        (7, 1, "sint"), (8, b"221011191251", "bytes"),
-        (9, started_ms, "sint"), (10, b"12", "bytes"),
-        (11, b"unknown", "bytes"), (12, 1, "sint"),
-        (13, b"745", "bytes"), (14, b"android", "bytes"),
-        (15, b"126", "bytes"), (16, b"unknown", "bytes"),
-        (17, b"\x00\x00\x00\x00", "bytes"), (18, 0, "sint"),
-        (19, b"", "bytes"), (20, 0, "sint"),
-        (21, int(field21), "sint"),
+def _helios(ts: int, _rand: bytes = b"") -> str:
+    nonce = os.urandom(4)
+    ascii_hex = hashlib.md5(nonce + b"8662").hexdigest().encode("ascii")
+    words = list(struct.unpack("<4Q", ascii_hex))
+    table = [words[0]]
+    b0 = words.pop(0)
+    b8 = words.pop(0)
+    for i in range(34):
+        val = ((_ror64(b8, 8) + b0) & 0xFFFFFFFFFFFFFFFF) ^ i
+        words.append(val)
+        val = (val ^ _ror64(b0, 61)) & 0xFFFFFFFFFFFFFFFF
+        table.append(val)
+        b0 = val
+        b8 = words.pop(0)
+    text = f"{ts}-646637794-8662".encode("ascii")
+    pad = 16 - (len(text) % 16)
+    data = text + bytes([pad]) * pad
+    out = bytearray(len(data))
+    for at in range(0, len(data), 16):
+        a, b = struct.unpack_from("<2Q", data, at)
+        for i in range(34):
+            b = table[i] ^ ((a + _ror64(b, 8)) & 0xFFFFFFFFFFFFFFFF)
+            a = b ^ _ror64(a, 61)
+        struct.pack_into("<2Q", out, at, a, b)
+    return base64.b64encode(nonce + bytes(out)).decode("ascii")
+
+
+def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce_str: str,
+            started_ms: int, values: dict | None = None) -> str:
+    f13 = _hash_f13(q_hash, b_hash, ts)
+    who = values or {}
+    flags = b"\x00" * 8
+    device = _proto([
+        (1, 1, "sint"), (2, 2, "sint"), (3, "8662", "bytes"), (4, did, "bytes"),
+        (5, nonce_str, "bytes"), (6, "!noperm!", "bytes"), (12, "Asia/Shanghai,8", "bytes"),
+        (13, "zh_CN", "bytes"), (22, str(who.get("os_version", "12")), "bytes"),
+        (25, started_ms, "sint"), (30, str(who.get("device_type", "PGT-AN10")), "bytes"),
+        (31, "HONOR", "bytes"), (32, str(who.get("device_type", "PGT-AN10")), "bytes"), (34, "HONOR", "bytes"),
     ])
-    outer = _proto([
-        (1, 3, "sint"), (2, 11, "sint"),
-        (3, q_hash, "bytes"), (4, b_hash, "bytes"),
-        (5, _sum_md5(digest), "sint"), (6, digest, "bytes"),
-        (7, b"\x00\x00\x00\x00", "bytes"), (8, b"\x00\x00\x00\x00", "bytes"),
-        (9, ts, "sint"), (10, b"0", "bytes"),
-        (11, b"8662", "bytes"), (12, b"1.1.0", "bytes"),
-        (13, b"7.4.3.32", "bytes"), (14, did, "bytes"),
-        (15, inner, "bytes"), (16, b"258949", "bytes"),
-        (17, b"02", "bytes"), (18, b"", "bytes"),
-        (19, 12, "sint"),
+    ver_name = str(who.get("version_name", "7.4.3.32"))
+    env = _proto([
+        (6, "v04.10.03.04-bugfix", "bytes"), (8, str(who.get("channel", "vivo_8662_64")), "bytes"),
+        (12, device, "bytes"), (14, ver_name, "bytes"),
     ])
-    rand = os.urandom(4)
-    k0 = struct.unpack("<Q", hashlib.md5(rand).digest()[:8])[0]
-    k1 = struct.unpack("<Q", hashlib.md5(struct.pack("<Q", k0)).digest()[:8])[0]
-    key = struct.pack("<2Q", _ror64(k0, 12), _ror64(k1, 32))
-    enc = _v5_medusa_aes(outer, key)
-    return base64.b64encode(b"\x01\x01\x01\x00" + rand + enc).decode("ascii")
+    r1 = struct.unpack("<I", os.urandom(4))[0]
+    message = _proto([
+        (1, V5_MAGIC, "bytes"), (2, 5, "sint"), (3, r1, "sint"), (4, "8662", "bytes"), (5, did, "bytes"),
+        (6, "646637794", "bytes"), (7, ver_name, "bytes"), (8, "v04.10.03-ml-android", "bytes"),
+        (9, 0x040A0300, "sint"), (10, flags, "bytes"), (12, ts, "sint"), (13, f13, "bytes"),
+        (14, q_hash[:6], "bytes"),
+        (15, _proto([(1, 1, "sint"), (2, 1, "sint"), (3, 1, "sint"), (5, 1, "sint")]), "bytes"),
+        (17, ts, "sint"), (20, "none", "bytes"), (21, int(field21), "sint"), (23, env, "bytes"),
+        (24, '{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}', "bytes"),
+    ])
+    nonce = struct.unpack("<I", os.urandom(4))[0]
+    high = (nonce >> 16) & 255
+    sm3_hash = _sm3(V5_SIGN_KEY + struct.pack("<I", nonce) + V5_SIGN_KEY)
+    seed_val = (~(((high << 11) | (nonce >> 24)) ^ (high >> 5) ^ high)) & 0xFFFFFFFF
+    seed = struct.pack("<I", seed_val)
+    transformed = bytearray((flags + _xmxor(message, sm3_hash))[::-1])
+    for i in range(len(transformed)):
+        transformed[i] ^= seed[(~i) & 3]
+    check = 0x18000001 | ((q_hash[0] & 63) << 14) | ((f13[0] & 63) << 8)
+    r2 = struct.unpack("<I", os.urandom(4))[0]
+    packed = bytes([0xCA]) + struct.pack("<II", r2, check) + bytes(transformed) + bytes([(nonce >> 16) & 255, (nonce >> 24) & 255])
+    encrypted = _CarrierV5(hashlib.md5(V5_SIGN_KEY[:16]).digest(), ts).encrypt(packed, hashlib.md5(V5_SIGN_KEY[16:]).digest())
+    prefix = bytearray(struct.pack("<I", 5) + V5_MAGIC)
+    t_bytes = struct.pack("<I", ts & 0xFFFFFFFF)
+    for i in range(len(prefix)):
+        prefix[i] ^= t_bytes[i & 3]
+    return base64.b64encode(bytes(prefix) + bytes([nonce & 255, (nonce >> 8) & 255, 0, 1]) + encrypted).decode("ascii")
 
 
-def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 123,
+def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 377,
             nonce: str = "", started_ms: int = 0):
     ts = int(now_ms // 1000)
     b_hash = hashlib.md5(body).digest() if body is not None else b"\x00" * 16
@@ -362,9 +490,9 @@ def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: i
         if _v5_branch(q_hash, b_hash, ts) == 12:
             headers = {
                 "x-khronos": str(ts),
-                "x-helios": _helios(ts, os.urandom(4)),
+                "x-helios": _helios(ts),
                 "x-medusa": _medusa(q_hash, b_hash, ts, str(values.get("device_id", "")),
-                                    field21, nonce, started_ms),
+                                    field21, nonce, started_ms, values),
             }
             if body is not None:
                 headers["x-ss-stub"] = b_hash.hex().upper()
@@ -826,7 +954,7 @@ class Spider(_BaseSpider):
             return {"list": []}
 
         # 1. Try App video_detail/v1/ (ported from jackotom/hongguo-drama videoDetailRequest)
-        title, pic, intro, remarks, eps = "", "", "", "", []
+        title, pic, intro, remarks, raw_eps = "", "", "", "", []
         try:
             ident = self._get_identity()
             vd_values = {
@@ -857,18 +985,17 @@ class Spider(_BaseSpider):
             intro = str(vd.get("series_intro") or "")
             cnt = vd.get("episode_cnt") or 0
             remarks = str(vd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
-            series_ctype = str(vd.get("content_type") or "1004")
             for idx, ep in enumerate(vd.get("video_list") or [], 1):
                 vid = str(ep.get("vid") or "")
                 ep_num = ep.get("vid_index") or idx
-                ep_ctype = str(ep.get("content_type") or series_ctype or "1004")
                 if vid:
-                    eps.append(f"第{ep_num}集${sid}:{vid}:{ep_ctype}")
+                    raw_eps.append((ep_num, vid))
         except Exception:
             pass
 
         # 2. Fallback to hongguoduanju.com SSR (/detail and /player)
-        if not eps:
+        is_web_only = False
+        if not raw_eps:
             for web_url in (f"{SITE}/detail?series_id={quote(sid)}", f"{SITE}/player/{quote(sid)}"):
                 try:
                     data = self._router_data(web_url)
@@ -880,13 +1007,36 @@ class Spider(_BaseSpider):
                     cnt = sd.get("episode_cnt") or 0
                     remarks = remarks or str(sd.get("episode_right_text") or (f"全{cnt}集" if cnt else ""))
                     for idx, vid in enumerate(sd.get("vid_list") or [], 1):
-                        eps.append(f"第{idx}集${sid}:{vid}:1004")
-                    if eps:
+                        raw_eps.append((idx, str(vid)))
+                    if raw_eps:
+                        is_web_only = True
                         break
                 except Exception:
                     continue
-            if not eps:
+            if not raw_eps:
                 return {"list": []}
+
+        # 3. Probe available resolutions (sorted highest to lowest)
+        qualities = []
+        if is_web_only:
+            qualities = ["360P"]
+        else:
+            try:
+                streams = self._resolve_app_v5_list(raw_eps[0][1], "1004")
+                for st in streams:
+                    if st["quality"] not in qualities:
+                        qualities.append(st["quality"])
+            except Exception:
+                pass
+            if not qualities:
+                qualities = list(DEFAULT_QUALITIES)
+            qualities.sort(key=_quality_score, reverse=True)
+
+        play_from = "$$$".join(qualities)
+        play_url = "$$$".join(
+            "#".join(f"第{ep_num}集${sid}:{vid}:{ep_num}:{q}" for ep_num, vid in raw_eps)
+            for q in qualities
+        )
 
         return {"list": [{
             "vod_id": sid,
@@ -894,11 +1044,11 @@ class Spider(_BaseSpider):
             "vod_pic": pic,
             "vod_remarks": remarks,
             "vod_content": intro,
-            "vod_play_from": "紅果短劇" if eps else "",
-            "vod_play_url": "#".join(eps),
+            "vod_play_from": play_from,
+            "vod_play_url": play_url,
         }]}
 
-    def _resolve_app_v5(self, vid: str, content_type: str = "1004"):
+    def _resolve_app_v5_list(self, vid: str, content_type: str = "1004") -> list:
         ident = self._get_identity()
         common_745 = {
             "aid": "8662", "app_name": "novelread", "version_code": "74532", "version_name": "7.4.5.32",
@@ -961,6 +1111,7 @@ class Spider(_BaseSpider):
                 vlist = model.get("video_list") or {}
                 items = list(vlist.values()) if isinstance(vlist, dict) else list(vlist)
                 items.sort(key=lambda x: int(x.get("vheight") or 0), reverse=True)
+                out = []
                 for item in items:
                     raw_url = self._clean_url(item.get("main_url") or item.get("backup_url_1") or item.get("backup_url"))
                     if not raw_url:
@@ -969,16 +1120,29 @@ class Spider(_BaseSpider):
                     spade_a = item.get("spade_a") or (item.get("encrypt_info") or {}).get("spade_a")
                     key = derive_content_key(spade_a) if spade_a else None
                     codec = "hevc" if "hevc" in str(item.get("codec_type") or "").lower() else "h264"
-                    return {"url": url, "key": key, "codec": codec, "ua": V5_UA}
+                    out.append({"url": url, "key": key, "codec": codec, "ua": V5_UA,
+                                "quality": _quality_label(item), "height": int(item.get("vheight") or 0)})
+                if out:
+                    out.sort(key=lambda x: x["height"], reverse=True)
+                    return out
             except Exception as exc:
                 last_err = exc
         raise RuntimeError(f"App V5 取流失敗: {last_err}")
+
+    def _resolve_app_v5(self, vid: str, content_type: str = "1004", quality: str = ""):
+        streams = self._resolve_app_v5_list(vid, content_type)
+        if quality:
+            for st in streams:
+                if st["quality"].upper() == quality.upper():
+                    return st
+        return streams[0]
 
     def playerContent(self, flag, id, vipFlags=None):
         parts = str(id or "").split(":")
         sid = parts[0] if len(parts) > 1 else ""
         vid = parts[1] if len(parts) > 1 else parts[0]
-        content_type = parts[2] if len(parts) > 2 and parts[2].isdigit() else "1004"
+        ep_num = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        quality = parts[3] if len(parts) > 3 else str(flag or "")
         if re.fullmatch(r"v1_[A-Za-z0-9_-]{8,128}", vid):
             return {
                 "parse": 0,
@@ -990,35 +1154,49 @@ class Spider(_BaseSpider):
 
         # 1. Optional self-hosted hongguo-web proxy
         if self._proxy_base:
-            qs = urlencode({"vid": vid, "series_id": sid})
+            qs = urlencode({"vid": vid, "series_id": sid, "quality": quality})
             return {"parse": 0, "url": f"{self._proxy_base}/api/play?{qs}", "header": {"User-Agent": WEB_UA}}
 
-        # 2. Public web fallback (plaintext 360P MP4 for free preview episodes)
-        try:
-            r = requests.post(
-                f"{SITE}/api/video/protected/fallback-play-info",
-                json={"item_id": vid},
-                headers={"User-Agent": WEB_UA, "Referer": f"{SITE}/", "Origin": SITE},
-                timeout=10,
-            )
-            if r.status_code == 200:
-                info = r.json()
-                play_url = self._clean_url(info.get("main_url") or info.get("backup_url"))
-                if play_url:
-                    return {"parse": 0, "url": play_url,
-                            "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"}}
-        except Exception:
-            pass
+        # 2. Public web fallback when 360P is requested (or as fallback below)
+        if quality.upper() == "360P":
+            try:
+                r = requests.post(
+                    f"{SITE}/api/video/protected/fallback-play-info",
+                    json={"item_id": vid},
+                    headers={"User-Agent": WEB_UA, "Referer": f"{SITE}/", "Origin": SITE},
+                    timeout=10,
+                )
+                if r.status_code == 200:
+                    info = r.json()
+                    play_url = self._clean_url(info.get("main_url") or info.get("backup_url"))
+                    if play_url:
+                        return {"parse": 0, "url": play_url,
+                                "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"}}
+            except Exception:
+                pass
 
         # 3. App V5 + CENC localProxy
         try:
-            stream = self._resolve_app_v5(vid, content_type)
+            stream = self._resolve_app_v5(vid, "1004", quality)
             if not stream["key"]:
                 return {"parse": 0, "url": stream["url"], "header": {"User-Agent": stream["ua"]}}
             self._streams[vid] = stream
             proxy_url = f"{self.getProxyUrl()}&vid={vid}&t={int(time.time())}"
             return {"parse": 0, "url": proxy_url, "header": {}}
         except Exception as exc:
+            # 4. Web SSR preview token fallback for early free episodes
+            if sid and ep_num > 0:
+                try:
+                    data = self._router_data(f"{SITE}/detail?series_id={quote(sid)}")
+                    vids = (data.get("loaderData", {}).get("detail_page") or {}).get("seriesDetail", {}).get("vid_list") or []
+                    if ep_num <= len(vids) and re.fullmatch(r"v1_[A-Za-z0-9_-]{8,128}", str(vids[ep_num - 1])):
+                        return {
+                            "parse": 0,
+                            "url": f"{SITE}/video/public/{vids[ep_num - 1]}/360p.mp4",
+                            "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"},
+                        }
+                except Exception:
+                    pass
             return {"parse": 0, "url": "", "msg": f"紅果解析失敗（{exc}）"}
 
     def localProxy(self, param):

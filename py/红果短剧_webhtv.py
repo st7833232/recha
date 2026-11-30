@@ -1090,75 +1090,76 @@ class Spider(_BaseSpider):
         }]}
 
     def _resolve_app_v5_list(self, vid: str, content_type: str = "1004") -> list:
-        ident = self._get_identity()
-        open_pairs = {
-            "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
-            "channel": "update_64", "aid": "8662", "app_name": "novelread",
-            "version_code": "74332", "version_name": "7.4.3.32",
-            "manifest_version_code": "74332", "update_version_code": "74332",
-            "resolution": "1280*2772", "dpi": "520", "device_type": "25053RT47C", "device_brand": "Redmi",
-            "language": "zh", "os_api": "36", "os_version": "16", "ac": "wifi", "host_abi": "arm64-v8a",
-            "dragon_device_type": "phone", "pv_player": "74332", "compliance_status": "0",
-            "need_personal_recommend": "1", "player_so_load": "1", "is_android_pad_screen": "0",
-            "iid": ident["iid"], "device_id": ident["device_id"],
-        }
-        biz_open = {
-            "detail_page_version": 0, "device_level": 1, "disable_digg_stat": False,
-            "disable_video_relate_book": False, "need_all_video_definition": True,
-            "need_mp4_align": False, "use_os_player": False, "use_server_dns": False, "video_platform": 1024,
-        }
-        routes = [
-            ("post", f"{READING_HOST}/novel/player/multi_video_model/player/v1", open_pairs,
-             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
-            ("post", f"{FQ_HOST_A}/novel/player/multi_video_model/player/v1", open_pairs,
-             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
-            ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", open_pairs,
-             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
-            ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", open_pairs,
-             {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "preload"}, 369),
-            ("get", f"{READING_HOST}/reading/bookapi/video_tab/multi_video_model/v1/",
-             {**open_pairs, "video_id": vid, "video_id_type": "0", "device_level": "1",
-              "need_all_video_definition": "1", "need_mp4_align": "0", "use_os_player": "0",
-              "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 369),
-        ]
         last_err = None
-        for method, base, vals, payload, f21 in routes:
-            try:
-                res = self._v5_post(base, vals, payload, f21) if method == "post" else self._v5_get(base, vals)
-                data = res.get("data") or {}
-                entry = None
-                if isinstance(data, dict):
-                    bucket = data.get(content_type) or data.get("1004")
-                    if isinstance(bucket, dict):
-                        entry = bucket.get(vid)
-                    if not isinstance(entry, dict):
-                        entry = data.get(vid) or data
-                model = (entry or {}).get("video_model")
-                if isinstance(model, str):
-                    model = json.loads(model)
-                if not isinstance(model, dict):
-                    continue
-                seed_b64 = model.get("key_seed") or (entry or {}).get("key_seed") or ""
-                seed = base64.b64decode(seed_b64) if seed_b64 else b""
-                vlist = model.get("video_list") or {}
-                items = list(vlist.values()) if isinstance(vlist, dict) else list(vlist)
-                items.sort(key=lambda x: int(x.get("vheight") or 0), reverse=True)
-                out = []
-                for item in items:
-                    raw_url = self._clean_url(item.get("main_url") or item.get("backup_url_1") or item.get("backup_url"))
-                    if not raw_url:
+        for attempt in range(2):
+            ident = self._get_identity(fresh=(attempt > 0))
+            open_pairs = {
+                "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
+                "channel": "update_64", "aid": "8662", "app_name": "novelread",
+                "version_code": "74332", "version_name": "7.4.3.32",
+                "manifest_version_code": "74332", "update_version_code": "74332",
+                "resolution": "1280*2772", "dpi": "520", "device_type": "25053RT47C", "device_brand": "Redmi",
+                "language": "zh", "os_api": "36", "os_version": "16", "ac": "wifi", "host_abi": "arm64-v8a",
+                "dragon_device_type": "phone", "pv_player": "74332", "compliance_status": "0",
+                "need_personal_recommend": "1", "player_so_load": "1", "is_android_pad_screen": "0",
+                "iid": ident["iid"], "device_id": ident["device_id"],
+            }
+            biz_open = {
+                "detail_page_version": 0, "device_level": 1, "disable_digg_stat": False,
+                "disable_video_relate_book": False, "need_all_video_definition": True,
+                "need_mp4_align": False, "use_os_player": False, "use_server_dns": False, "video_platform": 1024,
+            }
+            routes = [
+                ("post", f"{READING_HOST}/novel/player/multi_video_model/player/v1", open_pairs,
+                 {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+                ("post", f"{FQ_HOST_A}/novel/player/multi_video_model/player/v1", open_pairs,
+                 {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+                ("post", f"{FQ_HOST_B}/novel/player/multi_video_model/player/v1", open_pairs,
+                 {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "player"}, 369),
+                ("post", f"{READING_HOST}/novel/player/multi_video_model/preload/v1", open_pairs,
+                 {"biz_param": biz_open, "mixed_video_id_map": {content_type: [vid]}, "dr_scene": "preload"}, 369),
+                ("get", f"{READING_HOST}/reading/bookapi/video_tab/multi_video_model/v1/",
+                 {**open_pairs, "video_id": vid, "video_id_type": "0", "device_level": "1",
+                  "need_all_video_definition": "1", "need_mp4_align": "0", "use_os_player": "0",
+                  "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 369),
+            ]
+            for method, base, vals, payload, f21 in routes:
+                try:
+                    res = self._v5_post(base, vals, payload, f21) if method == "post" else self._v5_get(base, vals)
+                    data = res.get("data") or {}
+                    entry = None
+                    if isinstance(data, dict):
+                        bucket = data.get(content_type) or data.get("1004")
+                        if isinstance(bucket, dict):
+                            entry = bucket.get(vid)
+                        if not isinstance(entry, dict):
+                            entry = data.get(vid) or data
+                    model = (entry or {}).get("video_model")
+                    if isinstance(model, str):
+                        model = json.loads(model)
+                    if not isinstance(model, dict):
                         continue
-                    url = decrypt_spade_url(raw_url, seed) if seed else raw_url
-                    spade_a = item.get("spade_a") or (item.get("encrypt_info") or {}).get("spade_a")
-                    key = derive_content_key(spade_a) if spade_a else None
-                    codec = "hevc" if "hevc" in str(item.get("codec_type") or "").lower() else "h264"
-                    out.append({"url": url, "key": key, "codec": codec, "ua": V5_UA,
-                                "quality": _quality_label(item), "height": int(item.get("vheight") or 0)})
-                if out:
-                    out.sort(key=lambda x: x["height"], reverse=True)
-                    return out
-            except Exception as exc:
-                last_err = exc
+                    seed_b64 = model.get("key_seed") or (entry or {}).get("key_seed") or ""
+                    seed = base64.b64decode(seed_b64) if seed_b64 else b""
+                    vlist = model.get("video_list") or {}
+                    items = list(vlist.values()) if isinstance(vlist, dict) else list(vlist)
+                    items.sort(key=lambda x: int(x.get("vheight") or 0), reverse=True)
+                    out = []
+                    for item in items:
+                        raw_url = self._clean_url(item.get("main_url") or item.get("backup_url_1") or item.get("backup_url"))
+                        if not raw_url:
+                            continue
+                        url = decrypt_spade_url(raw_url, seed) if seed else raw_url
+                        spade_a = item.get("spade_a") or (item.get("encrypt_info") or {}).get("spade_a")
+                        key = derive_content_key(spade_a) if spade_a else None
+                        codec = "hevc" if "hevc" in str(item.get("codec_type") or "").lower() else "h264"
+                        out.append({"url": url, "key": key, "codec": codec, "ua": V5_UA,
+                                    "quality": _quality_label(item), "height": int(item.get("vheight") or 0)})
+                    if out:
+                        out.sort(key=lambda x: x["height"], reverse=True)
+                        return out
+                except Exception as exc:
+                    last_err = exc
         raise RuntimeError(f"App V5 取流失敗: {last_err}")
 
     def _resolve_app_v5(self, vid: str, content_type: str = "1004", quality: str = ""):

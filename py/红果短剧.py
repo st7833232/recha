@@ -1152,7 +1152,8 @@ class Spider(_BaseSpider):
                         url = decrypt_spade_url(raw_url, seed) if seed else raw_url
                         spade_a = item.get("spade_a") or (item.get("encrypt_info") or {}).get("spade_a")
                         key = derive_content_key(spade_a) if spade_a else None
-                        codec = "hevc" if "hevc" in str(item.get("codec_type") or "").lower() else "h264"
+                        c_str = str(item.get("codec_type") or "").lower()
+                        codec = "hevc" if any(k in c_str for k in ("hevc", "hvc", "hev", "265", "bytevc1")) else "h264"
                         out.append({"url": url, "key": key, "codec": codec, "ua": V5_UA,
                                     "quality": _quality_label(item), "height": int(item.get("vheight") or 0)})
                     if out:

@@ -157,5 +157,34 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(end - start + 1, module.SEG_SIZE)
 
 
+    def test_initial_read_combines_zero_based_ranges(self):
+        size = self.spider._initial_read_size
+        self.assertEqual(size(""), module.SEG_SIZE)
+        self.assertEqual(size("bytes=0-"), module.SEG_SIZE)
+        self.assertEqual(size("bytes=0-524287"), 524288)
+        self.assertEqual(size("bytes=0-1"), module.INITIAL_RANGE_SIZE)
+        self.assertEqual(size("bytes=0-99999999"), module.SEG_SIZE)
+        self.assertEqual(size("bytes=100-"), module.INITIAL_RANGE_SIZE)
+        self.assertEqual(size("bytes=-100"), module.INITIAL_RANGE_SIZE)
+
+    def test_combined_initial_read_can_serve_first_segment_without_second_fetch(self):
+        self.spider._initial_range = (self.stream, b"x" * module.SEG_SIZE)
+        with patch.object(self.spider, "_read_media_range") as fetch:
+            data = self.spider._read_with_initial_range(self.stream, 0, module.SEG_SIZE - 1, module.SEG_SIZE * 2)
+        self.assertEqual(len(data), module.SEG_SIZE)
+        fetch.assert_not_called()
+
+    def test_operation_reports_request_count_and_restores_scope(self):
+        session = Mock()
+        session.request.return_value.status_code = 200
+        def operation():
+            self.spider._http("GET", self.stream["url"], timeout=4)
+            self.spider._http("GET", self.stream["url"], timeout=4)
+            self.assertEqual(self.spider._http_local.request_count, 2)
+        with patch.object(module.requests, "Session", return_value=session):
+            self.spider._with_http_budget(25, operation)
+        self.assertIsNone(self.spider._http_local.request_count)
+
+
 if __name__ == "__main__":
     unittest.main()

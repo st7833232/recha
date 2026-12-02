@@ -903,7 +903,7 @@ class Spider(_BaseSpider):
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
-        # Only the most recently prepared stream's initial upstream bytes are retained.
+        # At most one initial upstream range (up to SEG_SIZE) is retained.
         self._initial_range = None
         self._nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
         self._started_ms = int(time.time() * 1000)
@@ -935,15 +935,23 @@ class Spider(_BaseSpider):
     def _with_http_budget(self, seconds, operation, *args):
         """Soft total network budget; never leak a caller's deadline to a later request."""
         previous = getattr(self._http_local, "deadline", None)
+        previous_count = getattr(self._http_local, "request_count", None)
+        self._http_local.request_count = 0
         began = time.monotonic()
         deadline = began + seconds
         self._http_local.deadline = min(previous, deadline) if previous is not None else deadline
         try:
             return operation(*args)
         finally:
+            count = self._http_local.request_count
             self._http_local.deadline = previous
-            _LOG.debug("operation %s elapsed_ms=%d", operation.__name__,
-                       int((time.monotonic() - began) * 1000))
+            self._http_local.request_count = None if previous_count is None else previous_count + count
+            elapsed = int((time.monotonic() - began) * 1000)
+            # Warning for slow paths so Android runtimes using the default Python log level
+            # can capture it; no URLs, request bodies or credentials are included.
+            log = _LOG.warning if elapsed >= 1000 else _LOG.debug
+            log("hongguo operation=%s elapsed_ms=%d requests=%d",
+                operation.__name__, elapsed, count)
 
     def _http(self, method, url, **kwargs):
         """Reuse connections per worker; keep the old per-request cookie semantics."""
@@ -970,6 +978,9 @@ class Spider(_BaseSpider):
             kwargs["timeout"] = (connect, remaining - connect)
         began = time.monotonic()
         status = "error"
+        count = getattr(self._http_local, "request_count", None)
+        if count is not None:
+            self._http_local.request_count = count + 1
         try:
             response = session.request(method, url, **kwargs)
             status = response.status_code
@@ -1565,14 +1576,32 @@ class Spider(_BaseSpider):
         end = int(last) if last else total - 1
         return start, min(end, start + SEG_SIZE - 1, total - 1)
 
+    @staticmethod
+    def _initial_read_size(rng):
+        """Combine a zero-based first media request with the metadata read, within one segment."""
+        if not rng:
+            return SEG_SIZE
+        match = re.fullmatch(r"bytes=0+-(\d*)", rng.strip(), re.I)
+        if not match:
+            return INITIAL_RANGE_SIZE
+        end = match.group(1)
+        if not end:
+            return SEG_SIZE
+        return min(SEG_SIZE, max(INITIAL_RANGE_SIZE, int(end) + 1))
+
     def localProxy(self, param):
         vid = str((param or {}).get("vid") or "")
         stream = self._streams.get(vid)
         if not stream:
             return [404, "text/plain", "stream not found"]
+        rng = str(param.get("range") or param.get("Range") or "")
+        cold = "prepared" not in stream
+        began = time.monotonic()
+        head_ms = 0
+        range_ms = 0
         try:
-            if "prepared" not in stream:
-                head, total = self._read_media_range(stream, 0, INITIAL_RANGE_SIZE - 1, 15)
+            if cold:
+                head, total = self._read_media_range(stream, 0, self._initial_read_size(rng) - 1, 15)
                 initial = head
                 cur, moov_end = 0, None
                 while cur + 8 <= len(head):
@@ -1596,19 +1625,27 @@ class Spider(_BaseSpider):
                 hdr_bytes, samples = prepare_cenc_header(head[:moov_end], stream["key"], stream["codec"])
                 stream["prepared"] = (total, hdr_bytes, samples)
                 self._initial_range = (stream, initial)
+                head_ms = int((time.monotonic() - began) * 1000)
 
             total, hdr_bytes, samples = stream["prepared"]
-            rng = str(param.get("range") or param.get("Range") or "")
             start, end = self._requested_range(rng, total)
 
             if start >= total or end < start:
                 return [416, "text/plain", "invalid media range", {"Content-Range": f"bytes */{total}"}]
+            range_began = time.monotonic()
             seg = self._read_with_initial_range(stream, start, end, total)
+            range_ms = int((time.monotonic() - range_began) * 1000)
             dec = decrypt_partial(seg, start, stream["key"], hdr_bytes, samples)
+            if cold:
+                _LOG.warning("hongguo first_range header_ms=%d range_ms=%d total_ms=%d bytes=%d",
+                             head_ms, range_ms, int((time.monotonic() - began) * 1000), len(seg))
             return [206, "video/mp4", dec, {
                 "Content-Range": f"bytes {start}-{end}/{total}",
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(len(dec)),
             }]
         except Exception as exc:
+            if cold:
+                _LOG.warning("hongguo first_range failed elapsed_ms=%d error_type=%s",
+                             int((time.monotonic() - began) * 1000), type(exc).__name__)
             return [502, "text/plain", f"proxy error: {exc}"]

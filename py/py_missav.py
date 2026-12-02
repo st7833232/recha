@@ -2,6 +2,8 @@
 # @Author  : Doubebly
 # @Time    : 2025/6/14 21:01
 import re
+import html
+import urllib.error
 import sys
 import urllib.request
 import urllib.parse
@@ -31,7 +33,6 @@ class Spider(Spider):
             "sec-fetch-user": "?1",
             "upgrade-insecure-requests": "1"
         }
-        self.error_url = "https://sf1-cdn-tos.huoshanstatic.com/obj/media-fe/xgplayer_doc_video/mp4/xgplayer-demo-720p.mp4"
 
     def getDependence(self):
         return []
@@ -180,7 +181,46 @@ class Spider(Spider):
                         )
         return {'list': video_list, 'parse': 0, 'jx': 0}
 
+    def _play_headers(self):
+        return {
+            "User-Agent": self.headers["User-Agent"],
+            "Origin": self.home_url,
+            "Referer": self.home_url.rstrip("/") + "/",
+            "Accept": "*/*",
+        }
+
+    def _playlist_candidates(self, page):
+        # Prefer complete, explicitly published HLS URLs.
+        page = html.unescape(page).replace(r'\/', '/')
+        candidates = re.findall(
+            r"""https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
+            page, flags=re.IGNORECASE
+        )
+        # Retain the existing legacy format as a compatibility fallback.
+        for data in re.findall(r'm3u8(.*?)com', page):
+            parts = data.split('|')[1:-1]
+            token = '-'.join(reversed(parts))
+            if re.fullmatch(r'[A-Za-z0-9-]{8,128}', token):
+                candidates.append(f"https://surrit.com/{token}/playlist.m3u8")
+        return list(dict.fromkeys(candidates))
+
+    def _valid_playlist(self, url):
+        try:
+            request = urllib.request.Request(url, headers=self._play_headers())
+            with urllib.request.urlopen(request, timeout=6) as response:
+                sample = response.read(4096)
+            if sample.lstrip(b'\xef\xbb\xbf \r\n\t').startswith(b'#EXTM3U'):
+                return True
+            print('[MissAV] Playlist response is not HLS')
+        except urllib.error.HTTPError as exc:
+            print(f'[MissAV] Playlist HTTP {exc.code}')
+        except (OSError, ValueError) as exc:
+            print(f'[MissAV] Playlist request failed: {type(exc).__name__}')
+        return False
+
     def detailContent(self, did):
+        if not did or not did[0]:
+            return {'list': [], 'parse': 0, 'jx': 0}
         ids = did[0]
         video_list = []
         res = self.api_req(f'{self.home_url}{ids}')
@@ -188,16 +228,12 @@ class Spider(Spider):
         if res == 'False':
             return {'list': [], 'parse': 0, 'jx': 0}
 
-        datas = re.findall(r'm3u8(.*?)com', res)
-        if len(datas) > 0:
-            b = datas[0].split('|')[1:-1]
-            b.reverse()
-            b = '-'.join(b)
-            # print(b)
-            url = f"https://surrit.com/{b}/playlist.m3u8"
-
-        else:
-            url = self.error_url
+        candidates = self._playlist_candidates(res)
+        url = next((candidate for candidate in candidates[:4]
+                    if self._valid_playlist(candidate)), '')
+        if not url:
+            print(f'[MissAV] No valid HLS playlist; candidates={len(candidates)}')
+            return {'list': [], 'parse': 0, 'jx': 0}
 
         video_list.append(
             {
@@ -252,13 +288,10 @@ class Spider(Spider):
         }
 
     def playerContent(self, flag, pid, vipFlags):
-        h2 = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
-            "Origin": "https://missav.ai",
-            "Referer": "https://missav.ai",
-        }
-
-        return {"url": pid, "header": h2, "parse": 0, "jx": 0}
+        if not isinstance(pid, str) or not pid.startswith(('https://', 'http://')):
+            print('[MissAV] Missing or invalid playback URL')
+            return {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}
+        return {"url": pid, "header": self._play_headers(), "parse": 0, "jx": 0}
 
     def localProxy(self, params):
         pass
@@ -266,16 +299,16 @@ class Spider(Spider):
     def destroy(self):
         return '正在Destroy'
 
-    def api_req(self,url):
-        # 创建请求对象
-        request = urllib.request.Request(url, headers=self.headers)
-        # 发起请求
+    def api_req(self, url):
         try:
-            response = urllib.request.urlopen(request)
-            data = response.read().decode('utf-8')
-            return data
-        except:
-            return 'False'
+            request = urllib.request.Request(url, headers=self.headers)
+            with urllib.request.urlopen(request, timeout=12) as response:
+                return response.read().decode('utf-8', errors='replace')
+        except urllib.error.HTTPError as exc:
+            print(f'[MissAV] Page HTTP {exc.code}')
+        except (OSError, ValueError) as exc:
+            print(f'[MissAV] Page request failed: {type(exc).__name__}')
+        return 'False'
 
 
 if __name__ == '__main__':

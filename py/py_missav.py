@@ -115,6 +115,43 @@ class Spider(Spider):
             'filters': {}
         }
 
+    @staticmethod
+    def _format_duration(value, numeric_seconds=False):
+        value = str(value or '').strip()
+        if numeric_seconds and re.fullmatch(r'\d+(?:\.\d+)?', value):
+            if len(value) > 16:
+                return ''
+            total = int(float(value))
+        elif re.fullmatch(r'\d{1,4}:\d{2}(?::\d{2})?', value):
+            fields = [int(part) for part in value.split(':')]
+            if fields[-1] >= 60 or (len(fields) == 3 and fields[1] >= 60):
+                return ''
+            total = fields[0] * 60 + fields[1] if len(fields) == 2 else (
+                fields[0] * 3600 + fields[1] * 60 + fields[2])
+        else:
+            match = re.fullmatch(r'PT(?:(\d{1,4})H)?(?:(\d{1,6})M)?(?:(\d{1,6})S)?', value, re.I)
+            if not match or not any(match.groups()):
+                return ''
+            hours, minutes, seconds = [int(part or 0) for part in match.groups()]
+            total = hours * 3600 + minutes * 60 + seconds
+        if not 0 < total <= 864000:
+            return ''
+        return f'{total // 3600:02d}:{total // 60 % 60:02d}:{total % 60:02d}'
+
+    def _card_duration(self, card):
+        # Use listing-card metadata and thumbnail overlays only.
+        # No per-video page requests or playback requests.
+        for value in card.xpath('.//@data-duration | .//*[@itemprop="duration"]/@content | .//*[@itemprop="duration"]/@datetime'):
+            duration = self._format_duration(value, numeric_seconds=True)
+            if duration:
+                return duration
+        for node in card.xpath('./div[1]//*[self::span or self::time or self::div]'):
+            value = ' '.join(node.itertext()).strip()
+            duration = self._format_duration(value)
+            if duration:
+                return duration
+        return ''
+
     def homeVideoContent(self):
         video_list = []
         res = self.api_req(self._page_url(self.home_path))
@@ -141,7 +178,7 @@ class Spider(Spider):
                             'vod_id': href,
                             'vod_name': name,
                             'vod_pic': pic,
-                            'vod_remarks': '',
+                            'vod_remarks': self._card_duration(i),
                             'style': {'type': 'rect','ratio': 1.5}
                         }
                     )
@@ -209,7 +246,7 @@ class Spider(Spider):
                                 'vod_id': href,
                                 'vod_name': name,
                                 'vod_pic': pic,
-                                'vod_remarks': '',
+                                'vod_remarks': self._card_duration(i),
                                 'style': {'type': 'rect', 'ratio': 1.5}
                             }
                         )
@@ -349,7 +386,7 @@ class Spider(Spider):
                             'vod_id': href,
                             'vod_name': name,
                             'vod_pic': pic,
-                            'vod_remarks': '',
+                            'vod_remarks': self._card_duration(i),
                             'style': {'type': 'rect', 'ratio': 1.5}
                         }
                     )

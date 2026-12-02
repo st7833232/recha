@@ -1,0 +1,146 @@
+# -*- coding: utf-8 -*-
+"""Offline CatVod contracts for the currently deployed single-file Spider.
+The legacy public-web implementation is tested separately against its pinned revision.
+These tests use synthetic responses; no upstream authentication or media is fetched.
+"""
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+SOURCE = Path(__file__).resolve().parents[1] / "py" / "红果短剧.py"
+spec = importlib.util.spec_from_file_location("hongguo_current_contract", SOURCE)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+VID = "7699003626647194649"
+SID = "123456789"
+MEDIA = "https://v1.fqnovelvod.com/test.mp4"
+
+
+class CurrentContractTests(unittest.TestCase):
+    def setUp(self):
+        self.spider = module.Spider()
+
+    def test_home_contains_three_main_categories(self):
+        result = self.spider.homeContent(True)
+        ids = {entry["type_id"] for entry in result["class"]}
+        self.assertTrue({"real-drama", "comic-drama", "ai-drama"}.issubset(ids))
+        self.assertIsInstance(result["filters"], dict)
+
+    def test_category_only_forwards_supported_filters_and_keeps_posters(self):
+        data = {"loaderData": {"category_page": {"recommendList": [
+            {"series_id": SID, "series_name": "Example", "series_cover": "https://images.example/cover.jpg"}]}}}
+        with patch.object(self.spider, "_router_data", return_value=data) as request:
+            result = self.spider.categoryContent("ai-drama", "2", True, {"background": "1", "cat": "../other"})
+        self.assertEqual(result["page"], 2)
+        self.assertEqual(result["list"][0]["vod_pic"], "https://images.example/cover.jpg")
+        url = request.call_args.args[0]
+        self.assertIn("category_type=ai-drama", url)
+        self.assertIn("page=2", url)
+        self.assertIn("background=1", url)
+        self.assertNotIn("cat=", url)
+
+    def test_search_preserves_pagination_intro_and_poster(self):
+        response = Mock()
+        response.json.return_value = {"searchList": [{"video_data": {
+            "series_id": SID, "series_title": "Example", "series_intro": "Synopsis",
+            "series_cover": "https://images.example/cover.jpg"}}], "totalCount": 30, "totalPages": 3}
+        with patch.object(self.spider, "_http", return_value=response) as request:
+            result = self.spider.searchContent("Example", False, "2")
+        self.assertEqual(result["page"], 2)
+        self.assertEqual(result["pagecount"], 3)
+        self.assertEqual(result["total"], 30)
+        self.assertEqual(result["list"][0]["vod_content"], "Synopsis")
+        self.assertEqual(result["list"][0]["vod_pic"], "https://images.example/cover.jpg")
+        self.assertEqual(request.call_args.kwargs["params"], {"query": "Example", "page": "2"})
+
+    def test_search_http_error_is_empty(self):
+        response = Mock()
+        response.raise_for_status.side_effect = module.requests.HTTPError("503")
+        with patch.object(self.spider, "_http", return_value=response):
+            self.assertEqual(self.spider.searchContent("Example")["list"], [])
+
+    def test_invalid_episode_does_not_make_network_request(self):
+        with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:
+            result = self.spider.playerContent("360P", "not-an-episode")
+        self.assertEqual(result["url"], "")
+        request.assert_not_called()
+        resolve.assert_not_called()
+
+    def test_invalid_detail_id_does_not_make_network_request(self):
+        with patch.object(self.spider, "_http") as request:
+            self.assertEqual(self.spider.detailContent(["bad"]), {"list": []})
+        request.assert_not_called()
+
+    def test_explicit_public_token_returns_same_episode_without_network(self):
+        token = "v1_abcdefgh"
+        with patch.object(self.spider, "_http") as request:
+            result = self.spider.playerContent("360P", SID + ":" + token + ":1:360P")
+        self.assertEqual(result["url"], module.SITE + "/video/public/" + token + "/360p.mp4")
+        self.assertEqual(result["parse"], 0)
+        request.assert_not_called()
+
+    def test_public_360_preserves_headers_and_disallows_redirects(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"code": 0, "main_url": MEDIA}
+        with patch.object(self.spider, "_http", return_value=response) as request:
+            result = self.spider.playerContent("360P", SID + ":" + VID + ":1:360P")
+        self.assertEqual(result["url"], MEDIA)
+        self.assertEqual(result["parse"], 0)
+        self.assertEqual(result["header"]["Referer"], module.SITE + "/")
+        self.assertEqual(request.call_args.kwargs["json"], {"item_id": VID})
+        self.assertFalse(request.call_args.kwargs["allow_redirects"])
+
+    def test_public_denials_do_not_trigger_other_resolution(self):
+        for status in (401, 403, 429, 451):
+            with self.subTest(status=status), patch.object(self.spider, "_http", return_value=Mock(status_code=status)), \
+                    patch.object(self.spider, "_resolve_app_v5") as resolve:
+                result = self.spider.playerContent("360P", VID)
+                self.assertEqual(result["url"], "")
+                self.assertIn(str(status), result["msg"])
+                resolve.assert_not_called()
+
+    def test_untrusted_or_expired_public_media_is_rejected(self):
+        for info in (
+            {"main_url": "https://evil.fqnovelvod.com.example/test.mp4"},
+            {"main_url": "https://v1.fqnovelvod.com:8443/test.mp4"},
+            {"main_url": "http://v1.fqnovelvod.com/test.mp4"},
+            {"main_url": MEDIA, "url_expire": 1},
+            {"main_url": MEDIA, "url_expire": "NaN"},
+            {"main_url": MEDIA, "protectedPlayback": True},
+            {"main_url": MEDIA, "code": 1},
+            {"error": "unavailable"}, [],
+        ):
+            response = Mock(status_code=200)
+            response.json.return_value = info
+            with self.subTest(info=info), patch.object(self.spider, "_http", return_value=response), \
+                    patch.object(self.spider, "_resolve_app_v5") as resolve:
+                self.assertEqual(self.spider.playerContent("360P", VID)["url"], "")
+                resolve.assert_not_called()
+
+    def test_detail_web_fallback_preserves_episode_identity(self):
+        tokens = ["v1_abcdefgh", "v1_ijklmnop"]
+        data = {"loaderData": {"detail_page": {"seriesDetail": {"series_name": "Example",
+                "series_intro": "Synopsis", "episode_cnt": 2, "vid_list": tokens}}}}
+        with patch.object(self.spider, "_get_identity", side_effect=RuntimeError("offline")), \
+                patch.object(self.spider, "_router_data", return_value=data):
+            item = self.spider.detailContent([SID])["list"][0]
+        self.assertEqual(item["vod_content"], "Synopsis")
+        self.assertEqual(item["vod_remarks"], "全2集")
+        self.assertEqual(item["vod_play_from"], "360P")
+        self.assertEqual(item["vod_play_url"].split("#"), [
+            "第1集$" + SID + ":" + tokens[0] + ":1:360P",
+            "第2集$" + SID + ":" + tokens[1] + ":2:360P"])
+
+    def test_quality_labels_portrait_and_landscape(self):
+        for width, height, expected in ((720, 1280, "720P"), (1920, 1080, "1080P")):
+            with self.subTest(width=width, height=height):
+                self.assertEqual(module._quality_label({"width": width, "height": height}), expected)
+
+    def test_proxy_missing_stream_returns_not_found(self):
+        self.assertEqual(self.spider.localProxy({"vid": "missing"})[:2], [404, "text/plain"])
+
+
+if __name__ == "__main__":
+    unittest.main()

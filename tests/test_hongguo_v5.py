@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """Offline checks for the shared Hongguo Python Spider."""
 import importlib.util
+import os
 import json
 import subprocess
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SOURCE = Path(__file__).resolve().parents[1] / "py" / "红果短剧.py"
+SOURCE = Path(os.environ["HONGGUO_LEGACY_SOURCE"]) if "HONGGUO_LEGACY_SOURCE" in os.environ else Path(__file__).resolve().parents[1] / "py" / "红果短剧.py"
 spec = importlib.util.spec_from_file_location("hongguo_spider_test", SOURCE)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

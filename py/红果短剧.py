@@ -25,7 +25,7 @@ import struct
 import threading
 import time
 import uuid
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
 try:
@@ -1076,7 +1076,8 @@ class Spider(_BaseSpider):
         pic = self._clean_url(src.get("series_cover") or src.get("cover"))
         cnt = src.get("episode_cnt") or src.get("episodeCount") or 0
         rem = str(src.get("episode_right_text") or "").strip() or (f"全{cnt}集" if cnt else "")
-        return {"vod_id": sid, "vod_name": title, "vod_pic": pic, "vod_remarks": rem}
+        intro = str(src.get("series_intro") or src.get("intro") or item.get("series_intro") or "")
+        return {"vod_id": sid, "vod_name": title, "vod_pic": pic, "vod_remarks": rem, "vod_content": intro}
 
     # ---- Anonymous Device & V5 API ----
 
@@ -1235,6 +1236,7 @@ class Spider(_BaseSpider):
                          "Referer": f"{SITE}/search/{quote(word)}"},
                 timeout=15,
             )
+            r.raise_for_status()
             payload = r.json()
             rows = payload.get("searchList") or []
             items = [self._to_vod(x) for x in rows]
@@ -1446,6 +1448,36 @@ class Spider(_BaseSpider):
         self._activate_media_cache(None)
         return self._with_http_budget(PLAYBACK_HTTP_BUDGET, self._player_content, flag, id, vipFlags)
 
+    @staticmethod
+    def _validated_public_url(info):
+        """Accept only a successful, current, public media URL on the known CDN."""
+        if not isinstance(info, dict):
+            return ""
+        base = info.get("base_resp")
+        code = base.get("StatusCode", info.get("code", 0)) if isinstance(base, dict) else info.get("code", 0)
+        if str(code or 0) != "0" or info.get("error") or any(info.get(k) for k in
+                ("protectedPlayback", "protected_playback", "need_login", "need_pay", "is_drm", "drm", "is_encrypted")):
+            return ""
+        raw = info.get("main_url") or info.get("backup_url")
+        if not isinstance(raw, str) or not raw or len(raw) > 8192 or re.search(r"[\s\\]", raw):
+            return ""
+        try:
+            parsed = urlsplit(raw)
+            host = (parsed.hostname or "").lower()
+            if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
+                    or parsed.port not in (None, 443)
+                    or not any(host == d or host.endswith("." + d)
+                               for d in ("qznovelvod.com", "fqnovelvod.com", "douyinvod.com"))):
+                return ""
+            expiry = info.get("url_expire")
+            if expiry not in (None, "", 0, "0"):
+                value = float(expiry)
+                if not (time.time() + 5 < value < float("inf")):
+                    return ""
+        except (TypeError, ValueError):
+            return ""
+        return raw
+
     def _player_content(self, flag, id, vipFlags=None):
         raw_id = str(id or "")
         if raw_id.startswith("hg-cenc-v1:"):
@@ -1487,14 +1519,16 @@ class Spider(_BaseSpider):
                     f"{SITE}/api/video/protected/fallback-play-info",
                     json={"item_id": vid},
                     headers={"User-Agent": WEB_UA, "Referer": f"{SITE}/", "Origin": SITE},
-                    timeout=10,
+                    timeout=10, allow_redirects=False,
                 )
+                if r.status_code in (401, 403, 429, 451):
+                    return {"parse": 0, "url": "", "msg": f"官網拒絕公開播放（HTTP {r.status_code}）"}
                 if r.status_code == 200:
-                    info = r.json()
-                    play_url = self._clean_url(info.get("main_url") or info.get("backup_url"))
+                    play_url = self._validated_public_url(r.json())
                     if play_url:
                         return {"parse": 0, "url": play_url,
                                 "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"}}
+                    return {"parse": 0, "url": "", "msg": "官網公開播放網址無效或已過期"}
             except Exception:
                 pass
 

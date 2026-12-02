@@ -219,7 +219,11 @@ class Spider(Spider):
                 url = self._decode_media(json.loads(m.group(1)))
             except ValueError:
                 continue
-            if url and re.search(r'\.(?:m3u8|mp4|flv|webm|mov|m4v|ts)
+            if url and re.search(r'\.(?:m3u8|mp4|flv|webm|mov|m4v|ts)\Z', urllib.parse.urlsplit(url).path, re.I):
+                return url
+        return ''
+
+    def detailContent(self, ids):
         did = self._fix(ids[0])
         text = html.unescape(self._get(did, fresh=True))
         name = self._txt(self._mid(text, "<h1", "</h1>")) or self._txt(self._mid(text, "标题：", "</span>"))
@@ -230,8 +234,7 @@ class Spider(Spider):
         remarks = " ".join(re.findall(r'类别：[\s\S]*?target=["\'][^"\']*["\']>(.*?)</a>', text))
         year = self._txt(self._mid(text, "日期：", "p>"))
         area = self._txt(self._mid(text, "时长：", "p>"))
-        pm = re.search(r'class=["\']btn btn-primary["\'][^>]+href=["\']([^"\']+)["\']', text)
-        play = self._fix(pm.group(1)) if pm else did
+        play = self._play_page(text, did)
         return {"list":[{"vod_id":did,"vod_name":name,"vod_pic":pic,"vod_director":director,"vod_actor":actor,"vod_remarks":remarks,"vod_year":year,"vod_area":area,"vod_content":content,"vod_play_from":"花都专线","vod_play_url":"播放$" + play}]}
     def searchContentPage(self, key, quick, pg):
         items = self._videos(self._get(self._fix("/vodsearch/-------------.html?wd=" + urllib.parse.quote(key))))

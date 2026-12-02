@@ -14,6 +14,7 @@ Combines:
 from __future__ import annotations
 
 import base64
+import logging
 import gzip
 import hashlib
 import json
@@ -144,6 +145,9 @@ CATEGORY_FILTERS = [
 ]
 
 SEG_SIZE = 1024 * 1024
+INITIAL_RANGE_SIZE = 256 * 1024
+HTTP_CONNECT_LIMIT = 4.0
+_LOG = logging.getLogger("hongguo.playback")
 DEFAULT_QUALITIES = ("1080P", "720P", "540P", "480P", "360P")
 
 
@@ -891,6 +895,8 @@ class Spider(_BaseSpider):
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
+        # Only the most recently prepared stream's initial upstream bytes are retained.
+        self._initial_range = None
         self._nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
         self._started_ms = int(time.time() * 1000)
 
@@ -925,11 +931,19 @@ class Spider(_BaseSpider):
             session = requests.Session()
             self._http_local.session = session
         session.cookies.clear()
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, (int, float)) and timeout > 0:
+            kwargs["timeout"] = (min(HTTP_CONNECT_LIMIT, timeout), timeout)
+        began = time.monotonic()
+        status = "error"
         try:
-            return session.request(method, url, **kwargs)
+            response = session.request(method, url, **kwargs)
+            status = response.status_code
+            return response
         finally:
             session.cookies.clear()
-
+            _LOG.debug("http %s status=%s elapsed_ms=%d", method, status,
+                       int((time.monotonic() - began) * 1000))
 
     def _router_data(self, url: str) -> dict:
         r = self._http("GET", url, headers={"User-Agent": WEB_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, timeout=15)
@@ -1394,6 +1408,54 @@ class Spider(_BaseSpider):
                     pass
             return {"parse": 0, "url": "", "msg": f"紅果解析失敗（{exc}）"}
 
+    def _read_media_range(self, stream, start, end, timeout):
+        """Read only the requested bytes; reject wrong offsets instead of corrupting playback."""
+        if start < 0 or end < start:
+            raise ValueError("invalid media range")
+        wanted = end - start + 1
+        with self._http("GET", stream["url"], headers={
+            "User-Agent": stream["ua"], "Range": f"bytes={start}-{end}",
+            "Accept-Encoding": "identity",
+        }, timeout=timeout, stream=True) as response:
+            response.raise_for_status()
+            if response.status_code == 206:
+                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""), re.I)
+                if not match:
+                    raise ValueError("missing or invalid Content-Range")
+                first, last, total = map(int, match.groups())
+                if first != start or last != min(end, total - 1) or not first <= last < total:
+                    raise ValueError("upstream media range mismatch")
+                expected = last - first + 1
+            elif response.status_code == 200 and start == 0:
+                # Some origins ignore the initial range. Never read the whole movie to inspect it.
+                total = int(response.headers.get("Content-Length") or 0)
+                if total <= 0:
+                    raise ValueError("missing media length")
+                expected = min(wanted, total)
+            else:
+                raise ValueError("upstream did not honor media range")
+            result = bytearray()
+            for chunk in response.iter_content(chunk_size=min(64 * 1024, expected)):
+                result.extend(chunk[:expected - len(result)])
+                if len(result) == expected:
+                    break
+            if len(result) != expected:
+                raise ValueError("truncated media range")
+            return bytes(result), total
+
+    def _read_with_initial_range(self, stream, start, end, total):
+        prefix = self._initial_range
+        data = b""
+        if prefix is not None and prefix[0] is stream and start < len(prefix[1]):
+            data = prefix[1][start:min(end + 1, len(prefix[1]))]
+        next_start = start + len(data)
+        if next_start <= end:
+            remaining, actual_total = self._read_media_range(stream, next_start, end, 20)
+            if actual_total != total:
+                raise ValueError("media length changed")
+            data += remaining
+        return data
+
     def localProxy(self, param):
         vid = str((param or {}).get("vid") or "")
         stream = self._streams.get(vid)
@@ -1401,15 +1463,8 @@ class Spider(_BaseSpider):
             return [404, "text/plain", "stream not found"]
         try:
             if "prepared" not in stream:
-                head_r = self._http("GET",
-                    stream["url"],
-                    headers={"User-Agent": stream["ua"], "Range": f"bytes=0-{256 * 1024 - 1}"},
-                    timeout=15,
-                )
-                head = head_r.content
-                cr = head_r.headers.get("Content-Range", "")
-                m = re.search(r"/(\d+)$", cr)
-                total = int(m.group(1)) if m else int(head_r.headers.get("Content-Length") or len(head))
+                head, total = self._read_media_range(stream, 0, INITIAL_RANGE_SIZE - 1, 15)
+                initial = head
                 cur, moov_end = 0, None
                 while cur + 8 <= len(head):
                     b_sz = struct.unpack_from(">I", head, cur)[0]
@@ -1425,14 +1480,13 @@ class Spider(_BaseSpider):
                 if not moov_end:
                     raise ValueError("moov box not found in initial header")
                 if moov_end > len(head):
-                    extra = self._http("GET",
-                        stream["url"],
-                        headers={"User-Agent": stream["ua"], "Range": f"bytes={len(head)}-{moov_end - 1}"},
-                        timeout=15,
-                    ).content
+                    extra, actual_total = self._read_media_range(stream, len(head), moov_end - 1, 15)
+                    if actual_total != total:
+                        raise ValueError("media length changed")
                     head += extra
                 hdr_bytes, samples = prepare_cenc_header(head[:moov_end], stream["key"], stream["codec"])
                 stream["prepared"] = (total, hdr_bytes, samples)
+                self._initial_range = (stream, initial)
 
             total, hdr_bytes, samples = stream["prepared"]
             rng = str(param.get("range") or param.get("Range") or "")
@@ -1444,11 +1498,9 @@ class Spider(_BaseSpider):
                 start, end = 0, min(SEG_SIZE - 1, total - 1)
             end = min(end, start + SEG_SIZE - 1, total - 1)
 
-            seg = self._http("GET",
-                stream["url"],
-                headers={"User-Agent": stream["ua"], "Range": f"bytes={start}-{end}"},
-                timeout=20,
-            ).content
+            if start >= total or end < start:
+                return [416, "text/plain", "invalid media range", {"Content-Range": f"bytes */{total}"}]
+            seg = self._read_with_initial_range(stream, start, end, total)
             dec = decrypt_partial(seg, start, stream["key"], hdr_bytes, samples)
             return [206, "video/mp4", dec, {
                 "Content-Range": f"bytes {start}-{end}/{total}",

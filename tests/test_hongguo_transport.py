@@ -113,5 +113,49 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.spider._requested_range("bytes=0-1,4-5", 1000), (1000, 999))
 
 
+    def test_public_cache_only_honors_explicit_freshness(self):
+        age = self.spider._public_cache_age
+        self.assertEqual(age({"Cache-Control": "public, max-age=120", "Age": "10"}), 30)
+        self.assertEqual(age({"Cache-Control": "public, max-age=20", "Age": "5"}), 15)
+        for headers in ({}, {"Cache-Control": "private, max-age=30"},
+                        {"Cache-Control": "public, no-store, max-age=30"},
+                        {"Cache-Control": "public, max-age=30", "Age": "31"},
+                        {"Cache-Control": "public, max-age=30", "Set-Cookie": "a=b"}):
+            self.assertEqual(age(headers), 0)
+
+    def test_public_cache_expiry_and_copy_isolation(self):
+        headers = {"Cache-Control": "public, max-age=20"}
+        with patch.object(module.time, "monotonic", return_value=10):
+            self.spider._remember_public("a", {"rows": [1]}, headers)
+            cached = self.spider._public_cached("a")
+            cached["rows"].append(2)
+            self.assertEqual(self.spider._public_cached("a"), {"rows": [1]})
+        with patch.object(module.time, "monotonic", return_value=30):
+            self.assertIsNone(self.spider._public_cached("a"))
+
+    def test_public_cache_is_bounded(self):
+        headers = {"Cache-Control": "public, max-age=20"}
+        for index in range(module.PUBLIC_CACHE_LIMIT + 1):
+            self.spider._remember_public(str(index), {"row": index}, headers)
+        self.assertIsNone(self.spider._public_cached("0"))
+        self.assertEqual(len(self.spider._public_cache), module.PUBLIC_CACHE_LIMIT)
+
+    def test_catalog_cache_does_not_retain_detail_or_player_pages(self):
+        response = Mock(text='_ROUTER_DATA = {"loaderData":{"test":1}}',
+                        headers={"Cache-Control": "public, max-age=30"})
+        with patch.object(self.spider, "_http", return_value=response) as request:
+            for path in ("/category?tab=1", "/detail?series_id=1", "/player/1"):
+                url = module.SITE + path
+                self.spider._router_data(url)
+                self.spider._router_data(url)
+        self.assertEqual(request.call_count, 5)
+
+    def test_large_suffix_starts_at_requested_offset(self):
+        total = module.SEG_SIZE * 5
+        start, end = self.spider._requested_range("bytes=-" + str(module.SEG_SIZE * 2), total)
+        self.assertEqual(start, module.SEG_SIZE * 3)
+        self.assertEqual(end - start + 1, module.SEG_SIZE)
+
+
 if __name__ == "__main__":
     unittest.main()

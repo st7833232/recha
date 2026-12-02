@@ -14,6 +14,7 @@ Combines:
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import logging
 import gzip
 import hashlib
@@ -149,6 +150,9 @@ INITIAL_RANGE_SIZE = 256 * 1024
 HTTP_CONNECT_LIMIT = 4.0
 DETAIL_HTTP_BUDGET = 30.0
 PLAYBACK_HTTP_BUDGET = 25.0
+PUBLIC_CACHE_LIMIT = 16
+PUBLIC_CACHE_MAX_BYTES = 512 * 1024
+PUBLIC_CACHE_MAX_AGE = 30.0
 _LOG = logging.getLogger("hongguo.playback")
 DEFAULT_QUALITIES = ("1080P", "720P", "540P", "480P", "360P")
 
@@ -894,6 +898,8 @@ class Spider(_BaseSpider):
         super().__init__()
         self._lock = threading.Lock()
         self._http_local = threading.local()
+        self._public_cache_lock = threading.Lock()
+        self._public_cache = OrderedDict()
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
@@ -973,7 +979,56 @@ class Spider(_BaseSpider):
             _LOG.debug("http %s status=%s elapsed_ms=%d", method, status,
                        int((time.monotonic() - began) * 1000))
 
+    @staticmethod
+    def _public_cache_age(headers):
+        # Only explicitly cacheable public responses; never cache private or no-store data.
+        directives = {}
+        for item in str(headers.get("Cache-Control", "")).lower().split(","):
+            name, _, value = item.strip().partition("=")
+            directives[name] = value.strip('"')
+        if any(name in directives for name in ("no-store", "no-cache", "private")):
+            return 0
+        if "public" not in directives or "max-age" not in directives or headers.get("Set-Cookie"):
+            return 0
+        try:
+            return max(0.0, min(PUBLIC_CACHE_MAX_AGE,
+                                float(int(directives["max-age"]) - int(headers.get("Age", 0)))))
+        except (TypeError, ValueError):
+            return 0
+
+    def _public_cached(self, key):
+        with self._public_cache_lock:
+            entry = self._public_cache.get(key)
+            if entry is None:
+                return None
+            expires, data = entry
+            if expires <= time.monotonic():
+                self._public_cache.pop(key, None)
+                return None
+            self._public_cache.move_to_end(key)
+        return json.loads(data)
+
+    def _remember_public(self, key, value, headers):
+        age = self._public_cache_age(headers)
+        if age <= 0:
+            return
+        data = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(data) > PUBLIC_CACHE_MAX_BYTES:
+            return
+        with self._public_cache_lock:
+            self._public_cache[key] = (time.monotonic() + age, data)
+            self._public_cache.move_to_end(key)
+            while len(self._public_cache) > PUBLIC_CACHE_LIMIT:
+                self._public_cache.popitem(last=False)
+
     def _router_data(self, url: str) -> dict:
+        # Public catalog/ranking pages only. Detail/player responses may contain playback
+        # credentials and must never be retained here.
+        cacheable = url.startswith((f"{SITE}/category?", f"{SITE}/rank/"))
+        if cacheable:
+            cached = self._public_cached(url)
+            if cached is not None:
+                return cached
         r = self._http("GET", url, headers={"User-Agent": WEB_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, timeout=15)
         r.raise_for_status()
         text = r.text
@@ -984,6 +1039,8 @@ class Spider(_BaseSpider):
         if first < 0:
             raise RuntimeError("路由資料格式錯誤")
         val, _ = json.JSONDecoder().raw_decode(text, first)
+        if cacheable and isinstance(val, dict) and val.get("loaderData"):
+            self._remember_public(url, val, r.headers)
         return val
 
     @staticmethod
@@ -1502,7 +1559,8 @@ class Spider(_BaseSpider):
         if not first:
             if not last or int(last) <= 0:
                 return total, total - 1
-            return max(0, total - min(int(last), SEG_SIZE)), total - 1
+            start = max(0, total - int(last))
+            return start, min(start + SEG_SIZE - 1, total - 1)
         start = int(first)
         end = int(last) if last else total - 1
         return start, min(end, start + SEG_SIZE - 1, total - 1)

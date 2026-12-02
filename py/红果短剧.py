@@ -147,6 +147,8 @@ CATEGORY_FILTERS = [
 SEG_SIZE = 1024 * 1024
 INITIAL_RANGE_SIZE = 256 * 1024
 HTTP_CONNECT_LIMIT = 4.0
+DETAIL_HTTP_BUDGET = 30.0
+PLAYBACK_HTTP_BUDGET = 25.0
 _LOG = logging.getLogger("hongguo.playback")
 DEFAULT_QUALITIES = ("1080P", "720P", "540P", "480P", "360P")
 
@@ -924,8 +926,27 @@ class Spider(_BaseSpider):
 
     # ---- HTTP & SSR helpers ----
 
+    def _with_http_budget(self, seconds, operation, *args):
+        """Soft total network budget; never leak a caller's deadline to a later request."""
+        previous = getattr(self._http_local, "deadline", None)
+        began = time.monotonic()
+        deadline = began + seconds
+        self._http_local.deadline = min(previous, deadline) if previous is not None else deadline
+        try:
+            return operation(*args)
+        finally:
+            self._http_local.deadline = previous
+            _LOG.debug("operation %s elapsed_ms=%d", operation.__name__,
+                       int((time.monotonic() - began) * 1000))
+
     def _http(self, method, url, **kwargs):
         """Reuse connections per worker; keep the old per-request cookie semantics."""
+        remaining = None
+        deadline = getattr(self._http_local, "deadline", None)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.1:
+                raise TimeoutError("HTTP operation budget exhausted")
         session = getattr(self._http_local, "session", None)
         if session is None:
             session = requests.Session()
@@ -933,7 +954,14 @@ class Spider(_BaseSpider):
         session.cookies.clear()
         timeout = kwargs.get("timeout")
         if isinstance(timeout, (int, float)) and timeout > 0:
-            kwargs["timeout"] = (min(HTTP_CONNECT_LIMIT, timeout), timeout)
+            connect, read = min(HTTP_CONNECT_LIMIT, timeout), timeout
+            if remaining is not None:
+                connect = min(connect, max(0.05, remaining * 0.25))
+                read = min(read, max(0.05, remaining - connect))
+            kwargs["timeout"] = (connect, read)
+        elif remaining is not None:
+            connect = min(HTTP_CONNECT_LIMIT, remaining * 0.25)
+            kwargs["timeout"] = (connect, remaining - connect)
         began = time.monotonic()
         status = "error"
         try:
@@ -1142,6 +1170,9 @@ class Spider(_BaseSpider):
             return {"page": page, "pagecount": 1, "limit": 10, "total": 0, "list": []}
 
     def detailContent(self, ids):
+        return self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)
+
+    def _detail_content(self, ids):
         sid = str(ids[0] if isinstance(ids, (list, tuple)) and ids else ids or "").strip()
         if not re.fullmatch(r"\d+", sid):
             return {"list": []}
@@ -1333,6 +1364,9 @@ class Spider(_BaseSpider):
         return streams[0]
 
     def playerContent(self, flag, id, vipFlags=None):
+        return self._with_http_budget(PLAYBACK_HTTP_BUDGET, self._player_content, flag, id, vipFlags)
+
+    def _player_content(self, flag, id, vipFlags=None):
         raw_id = str(id or "")
         if raw_id.startswith("hg-cenc-v1:"):
             # Handed off from native iOS/Android Openhongguo SDK with CENC keyHex
@@ -1456,6 +1490,23 @@ class Spider(_BaseSpider):
             data += remaining
         return data
 
+    @staticmethod
+    def _requested_range(rng, total):
+        """Return a bounded inclusive byte interval; suffix lengths are not end offsets."""
+        if not rng:
+            return 0, min(SEG_SIZE - 1, total - 1)
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip(), re.I)
+        if not match:
+            return total, total - 1
+        first, last = match.groups()
+        if not first:
+            if not last or int(last) <= 0:
+                return total, total - 1
+            return max(0, total - min(int(last), SEG_SIZE)), total - 1
+        start = int(first)
+        end = int(last) if last else total - 1
+        return start, min(end, start + SEG_SIZE - 1, total - 1)
+
     def localProxy(self, param):
         vid = str((param or {}).get("vid") or "")
         stream = self._streams.get(vid)
@@ -1490,13 +1541,7 @@ class Spider(_BaseSpider):
 
             total, hdr_bytes, samples = stream["prepared"]
             rng = str(param.get("range") or param.get("Range") or "")
-            m = re.match(r"bytes=(\d*)-(\d*)", rng, re.I)
-            if m:
-                start = int(m.group(1)) if m.group(1) else max(0, total - int(m.group(2) or SEG_SIZE))
-                end = int(m.group(2)) if m.group(2) else min(start + SEG_SIZE - 1, total - 1)
-            else:
-                start, end = 0, min(SEG_SIZE - 1, total - 1)
-            end = min(end, start + SEG_SIZE - 1, total - 1)
+            start, end = self._requested_range(rng, total)
 
             if start >= total or end < start:
                 return [416, "text/plain", "invalid media range", {"Content-Range": f"bytes */{total}"}]

@@ -80,5 +80,38 @@ class TransportTests(unittest.TestCase):
                 self.spider._read_media_range(self.stream, 0, 3, 4)
 
 
+    def test_expired_budget_does_not_start_http(self):
+        self.spider._http_local.deadline = 9.0
+        with patch.object(module.time, "monotonic", return_value=10.0), \
+             patch.object(module.requests, "Session") as factory:
+            with self.assertRaises(TimeoutError):
+                self.spider._http("GET", self.stream["url"], timeout=15)
+        factory.assert_not_called()
+
+    def test_budget_clamps_connect_and_read(self):
+        session = Mock()
+        self.spider._http_local.deadline = 12.0
+        with patch.object(module.time, "monotonic", return_value=10.0), \
+             patch.object(module.requests, "Session", return_value=session):
+            self.spider._http("GET", self.stream["url"], timeout=15)
+        self.assertEqual(session.request.call_args.kwargs["timeout"], (0.5, 1.5))
+
+    def test_budget_is_restored_after_failure(self):
+        def operation():
+            self.assertIsNotNone(self.spider._http_local.deadline)
+            raise RuntimeError("test")
+        with self.assertRaises(RuntimeError):
+            self.spider._with_http_budget(25, operation)
+        self.assertIsNone(self.spider._http_local.deadline)
+
+    def test_suffix_ranges_use_length_not_end_offset(self):
+        self.assertEqual(self.spider._requested_range("bytes=-100", 1000), (900, 999))
+        self.assertEqual(self.spider._requested_range("bytes=-2000", 1000), (0, 999))
+        self.assertEqual(self.spider._requested_range("bytes=900-", 1000), (900, 999))
+        self.assertEqual(self.spider._requested_range("bytes=1000-", 1000), (1000, 999))
+        self.assertEqual(self.spider._requested_range("bytes=-0", 1000), (1000, 999))
+        self.assertEqual(self.spider._requested_range("bytes=0-1,4-5", 1000), (1000, 999))
+
+
 if __name__ == "__main__":
     unittest.main()

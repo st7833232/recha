@@ -302,20 +302,64 @@ class Spider(Spider):
             'jx': 0
         }
 
-    def _probe_hls(self, url, headers):
+    def _read_hls_manifest(self, url, headers):
         try:
             request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=3) as response:
-                prefix = response.read(1024)
-                if prefix.startswith(b'\xef\xbb\xbf'):
-                    prefix = prefix[3:]
-                if prefix.lstrip().startswith(b'#EXTM3U'):
-                    return 'OK'
-                return 'not HLS'
+                raw = response.read(65537)
+                final_url = response.geturl()
+            if len(raw) > 65536:
+                return '', final_url, 'manifest exceeds diagnostic limit'
+            text = raw.decode('utf-8-sig', errors='replace').lstrip()
+            if not text.startswith('#EXTM3U'):
+                return '', final_url, 'not HLS'
+            return text, final_url, 'OK'
         except urllib.error.HTTPError as exc:
-            return f'HTTP {exc.code}'
+            return '', url, f'HTTP {exc.code}'
         except (OSError, ValueError) as exc:
-            return type(exc).__name__
+            return '', url, type(exc).__name__
+
+    def _hls_entries(self, text):
+        variants, segments = [], []
+        pending = False
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith('#EXT-X-STREAM-INF:'):
+                pending = True
+            elif not line.startswith('#'):
+                if pending:
+                    variants.append(line)
+                    pending = False
+                else:
+                    segments.append(line)
+        return variants, segments
+
+    def _probe_hls(self, url, headers):
+        # Diagnose one manifest chain without downloading media segments.
+        # Keep the original playback URL and let the player select quality.
+        text, final_url, status = self._read_hls_manifest(url, headers)
+        if status != 'OK':
+            return 'master: ' + status
+        variants, segments = self._hls_entries(text)
+        if variants:
+            child_url = urllib.parse.urljoin(final_url, variants[0])
+            if urllib.parse.urlsplit(child_url).scheme not in ('http', 'https'):
+                return 'child: invalid scheme'
+            child, _, status = self._read_hls_manifest(child_url, headers)
+            if status != 'OK':
+                return 'child: ' + status
+            nested, segments = self._hls_entries(child)
+            if nested:
+                print('[HLS] Nested master; deeper inspection delegated to player')
+                return 'OK'
+        if not segments:
+            if '#EXT-X-PART:' in (child if variants else text):
+                return 'OK'
+            return 'media: no segment entries'
+        print('[HLS] Media playlist contains segment entries; segment transport unverified')
+        return 'OK'
 
     def playerContent(self, flag, pid, vipFlags):
         result = {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}

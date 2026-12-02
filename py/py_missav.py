@@ -230,12 +230,6 @@ class Spider(Spider):
             r"""https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
             page, flags=re.IGNORECASE
         )
-        # Retain the existing legacy format as a compatibility fallback.
-        for data in re.findall(r'm3u8(.*?)com', page):
-            parts = data.split('|')[1:-1]
-            token = '-'.join(reversed(parts))
-            if re.fullmatch(r'[A-Za-z0-9-]{8,128}', token):
-                candidates.append(f"https://surrit.com/{token}/playlist.m3u8")
         return list(dict.fromkeys(candidates))
 
     def detailContent(self, did):
@@ -373,7 +367,9 @@ class Spider(Spider):
             page = self.api_req(page_url, strict=True)
             candidates = self._playlist_candidates(page)
             if not candidates:
-                raise RuntimeError('Playback P03: no HLS URL found in page')
+                raise RuntimeError(
+                    'Playback P03: no explicit HLS URL in page; '
+                    'source must provide a supported playback endpoint')
 
             failures = []
             for candidate in candidates[:3]:
@@ -381,6 +377,10 @@ class Spider(Spider):
                 if status == 'OK':
                     pid = candidate
                     break
+                if status.endswith(('HTTP 401', 'HTTP 403')):
+                    raise RuntimeError(
+                        'Playback P07: media access refused (' + status +
+                        '); use a source-authorized playback method')
                 failures.append(status)
             else:
                 raise RuntimeError(

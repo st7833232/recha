@@ -366,11 +366,18 @@ class Spider(Spider):
             with urllib.request.urlopen(request, timeout=3) as response:
                 raw = response.read(65537)
                 final_url = response.geturl()
-            if len(raw) > 65536:
-                return '', final_url, 'manifest exceeds diagnostic limit'
+            # A bounded diagnostic sample is not a limit on valid media.
+            # Inspect complete lines only when the response exceeds the sample.
+            truncated = len(raw) > 65536
+            if truncated:
+                raw = raw[:65536].rsplit(b'\n', 1)[0] if b'\n' in raw[:65536] else b''
             text = raw.decode('utf-8-sig', errors='replace').lstrip()
-            if not text.startswith('#EXTM3U'):
+            if not text or text.splitlines()[0].strip() != '#EXTM3U':
                 return '', final_url, 'not HLS'
+            if truncated:
+                variants, segments = self._hls_entries(text)
+                if not variants and not segments and '#EXT-X-PART:' not in text:
+                    return '', final_url, 'no entries in diagnostic prefix'
             return text, final_url, 'OK'
         except urllib.error.HTTPError as exc:
             return '', url, f'HTTP {exc.code}'

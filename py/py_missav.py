@@ -204,39 +204,16 @@ class Spider(Spider):
                 candidates.append(f"https://surrit.com/{token}/playlist.m3u8")
         return list(dict.fromkeys(candidates))
 
-    def _valid_playlist(self, url):
-        try:
-            request = urllib.request.Request(url, headers=self._play_headers())
-            with urllib.request.urlopen(request, timeout=6) as response:
-                sample = response.read(4096)
-            if sample.lstrip(b'\xef\xbb\xbf \r\n\t').startswith(b'#EXTM3U'):
-                return True
-            print('[MissAV] Playlist response is not HLS')
-        except urllib.error.HTTPError as exc:
-            print(f'[MissAV] Playlist HTTP {exc.code}')
-        except (OSError, ValueError) as exc:
-            print(f'[MissAV] Playlist request failed: {type(exc).__name__}')
-        return False
-
     def detailContent(self, did):
         if not did or not did[0]:
             return {'list': [], 'parse': 0, 'jx': 0}
-        ids = did[0]
-        video_list = []
-        res = self.api_req(f'{self.home_url}{ids}')
-        # print(res)
-        if res == 'False':
-            return {'list': [], 'parse': 0, 'jx': 0}
 
-        candidates = self._playlist_candidates(res)
-        url = next((candidate for candidate in candidates[:4]
-                    if self._valid_playlist(candidate)), '')
-        if not url:
-            print(f'[MissAV] No valid HLS playlist; candidates={len(candidates)}')
-            return {'list': [], 'parse': 0, 'jx': 0}
-
-        video_list.append(
-            {
+        ids = str(did[0])
+        # Return the detail immediately. Resolve the page only when playback
+        # is requested, so an unavailable stream cannot block the detail UI.
+        pid = 'page:' + urllib.parse.quote(ids, safe='')
+        return {
+            'list': [{
                 'type_name': '',
                 'vod_id': ids,
                 'vod_name': '',
@@ -247,11 +224,11 @@ class Spider(Spider):
                 'vod_director': '',
                 'vod_content': '',
                 'vod_play_from': 'MissAV',
-                'vod_play_url': f'01${url}'
-
-            }
-        )
-        return {"list": video_list, 'parse': 0, 'jx': 0}
+                'vod_play_url': f'01${pid}',
+            }],
+            'parse': 0,
+            'jx': 0
+        }
 
     def searchContent(self, key, quick, page='1'):
         wd = urllib.parse.quote(key)
@@ -288,10 +265,37 @@ class Spider(Spider):
         }
 
     def playerContent(self, flag, pid, vipFlags):
-        if not isinstance(pid, str) or not pid.startswith(('https://', 'http://')):
-            print('[MissAV] Missing or invalid playback URL')
-            return {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}
-        return {"url": pid, "header": self._play_headers(), "parse": 0, "jx": 0}
+        result = {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}
+        if not isinstance(pid, str) or not pid:
+            print('[MissAV] Missing playback ID')
+            return result
+
+        if pid.startswith('page:'):
+            page_id = urllib.parse.unquote(pid[5:])
+            page_url = urllib.parse.urljoin(self.home_url + '/', page_id)
+            parsed = urllib.parse.urlsplit(page_url)
+            origin = urllib.parse.urlsplit(self.home_url)
+            if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
+                print('[MissAV] Invalid detail page origin')
+                return result
+
+            page = self.api_req(page_url)
+            if page == 'False':
+                return result
+            candidates = self._playlist_candidates(page)
+            if not candidates:
+                print('[MissAV] No HLS candidates in detail page')
+                return result
+
+            # Let the actual player open the stream. No redundant blocking
+            # playlist probe, which may reject a stream the player can open.
+            pid = candidates[0]
+
+        if not pid.startswith(('https://', 'http://')):
+            print('[MissAV] Invalid playback URL')
+            return result
+        result["url"] = pid
+        return result
 
     def localProxy(self, params):
         pass

@@ -136,7 +136,7 @@ class CurrentContractTests(unittest.TestCase):
     def test_quality_labels_portrait_and_landscape(self):
         for width, height, expected in ((720, 1280, "720P"), (1920, 1080, "1080P")):
             with self.subTest(width=width, height=height):
-                self.assertEqual(module._quality_label({"width": width, "height": height}), expected)
+                self.assertEqual(module._quality_label({"video_meta": {"vwidth": width, "vheight": height}}), expected)
 
     def test_proxy_missing_stream_returns_not_found(self):
         self.assertEqual(self.spider.localProxy({"vid": "missing"})[:2], [404, "text/plain"])

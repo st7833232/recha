@@ -18,11 +18,13 @@ class Spider(Spider):
         return "MissAV"
 
     def init(self, extend):
-        self.home_url = 'https://missav.ai'
+        self.home_url = 'https://missav.ws'
+        self.home_path = '/dm339'
+        self.legacy_hosts = {'missav.ai', 'www.missav.ai', 'missav.ws', 'www.missav.ws'}
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-            "accept-language": "zh-CN,zh;q=0.9",
+            "accept-language": "zh-TW,zh;q=0.9,en;q=0.5",
             "cache-control": "no-cache",
             "pragma": "no-cache",
             "priority": "u=0, i",
@@ -33,6 +35,32 @@ class Spider(Spider):
             "sec-fetch-user": "?1",
             "upgrade-insecure-requests": "1"
         }
+
+    def _page_id(self, value):
+        # Normalize source-page identifiers independently of the site origin.
+        if not isinstance(value, str) or not value.strip():
+            return ''
+        try:
+            url = urllib.parse.urlsplit(
+                urllib.parse.urljoin(self.home_url + '/', value.strip()))
+            if url.scheme not in ('http', 'https') or url.hostname not in self.legacy_hosts:
+                return ''
+            return urllib.parse.urlunsplit(('', '', url.path or '/', url.query, ''))
+        except ValueError:
+            return ''
+
+    def _page_url(self, value):
+        path = self._page_id(value)
+        if not path:
+            raise RuntimeError('Playback P02: unexpected page origin')
+        return self.home_url + path
+
+    def _listing_url(self, value, page):
+        url = urllib.parse.urlsplit(self._page_url(value))
+        query = [(key, val) for key, val in urllib.parse.parse_qsl(
+            url.query, keep_blank_values=True) if key != 'page']
+        query.append(('page', str(page)))
+        return urllib.parse.urlunsplit(url._replace(query=urllib.parse.urlencode(query)))
 
     def getDependence(self):
         return []
@@ -89,7 +117,7 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         video_list = []
-        res = self.api_req(f'{self.home_url}/dm45')
+        res = self.api_req(self._page_url(self.home_path))
         # print(res)
         if res == 'False':
             return {'list': [],'parse': 0,'jx': 0}
@@ -103,7 +131,9 @@ class Spider(Spider):
             if len(names) > 0:
                 name = names[0].strip()
                 if len(name) > 0:
-                    href = i.xpath('./div[2]/a/@href')[0].replace(self.home_url, '')
+                    href = self._page_id(i.xpath('./div[2]/a/@href')[0])
+                    if not href:
+                        continue
                     pic = i.xpath('./div[1]/a/img/@data-src')[0]
                     # print(pic)
                     video_list.append(
@@ -126,7 +156,7 @@ class Spider(Spider):
         a = ['/actresses', '/actresses/ranking']
         b = ['/genres', '/makers']
         video_list = []
-        res = self.api_req(f'{self.home_url}{cid}?page={page}')
+        res = self.api_req(self._listing_url(cid, page))
         # print(res)
         if res == 'False':
             return {'list': [], 'parse': 0, 'jx': 0}
@@ -138,7 +168,9 @@ class Spider(Spider):
                 # print(names)
                 if len(names) > 0:
                     name = names[0].strip()
-                    href = i.xpath('./div/a/@href')[0].replace(self.home_url, '')
+                    href = self._page_id(i.xpath('./div/a/@href')[0])
+                    if not href:
+                        continue
                     pics = i.xpath('./a/div/img/@src')
                     if len(pics) > 0:
                         pic = pics[0]
@@ -167,7 +199,9 @@ class Spider(Spider):
                 if len(names) > 0:
                     name = names[0].strip()
                     if len(name) > 0:
-                        href = i.xpath('./div[2]/a/@href')[0].replace(self.home_url, '')
+                        href = self._page_id(i.xpath('./div[2]/a/@href')[0])
+                        if not href:
+                            continue
                         pic = i.xpath('./div[1]/a/img/@data-src')[0]
                         # print(pic)
                         video_list.append(
@@ -208,7 +242,9 @@ class Spider(Spider):
         if not did or not did[0]:
             return {'list': [], 'parse': 0, 'jx': 0}
 
-        ids = str(did[0])
+        ids = self._page_id(str(did[0]))
+        if not ids:
+            return {'list': [], 'parse': 0, 'jx': 0}
         # Return the detail immediately. Resolve the page only when playback
         # is requested, so an unavailable stream cannot block the detail UI.
         pid = 'page:' + urllib.parse.quote(ids, safe='')
@@ -231,9 +267,9 @@ class Spider(Spider):
         }
 
     def searchContent(self, key, quick, page='1'):
-        wd = urllib.parse.quote(key)
+        wd = urllib.parse.quote(str(key), safe='')
         video_list = []
-        res = self.api_req(f'{self.home_url}/search/{wd}?page={page}')
+        res = self.api_req(self._listing_url(f'/search/{wd}', page))
         if res == 'False':
             return {'list': [], 'parse': 0, 'jx': 0}
         root = etree.HTML(res)
@@ -245,7 +281,9 @@ class Spider(Spider):
             if len(names) > 0:
                 name = names[0].strip()
                 if len(name) > 0:
-                    href = i.xpath('./div[2]/a/@href')[0].replace(self.home_url, '')
+                    href = self._page_id(i.xpath('./div[2]/a/@href')[0])
+                    if not href:
+                        continue
                     pic = i.xpath('./div[1]/a/img/@data-src')[0]
                     # print(pic)
                     video_list.append(
@@ -271,11 +309,7 @@ class Spider(Spider):
 
         if pid.startswith('page:'):
             page_id = urllib.parse.unquote(pid[5:])
-            page_url = urllib.parse.urljoin(self.home_url + '/', page_id)
-            parsed = urllib.parse.urlsplit(page_url)
-            origin = urllib.parse.urlsplit(self.home_url)
-            if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
-                raise RuntimeError('Playback P02: unexpected page origin')
+            page_url = self._page_url(page_id)
 
             page = self.api_req(page_url, strict=True)
             candidates = self._playlist_candidates(page)

@@ -887,6 +887,7 @@ class Spider(_BaseSpider):
     def __init__(self):
         super().__init__()
         self._lock = threading.Lock()
+        self._http_local = threading.local()
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
@@ -917,8 +918,21 @@ class Spider(_BaseSpider):
 
     # ---- HTTP & SSR helpers ----
 
+    def _http(self, method, url, **kwargs):
+        """Reuse connections per worker; keep the old per-request cookie semantics."""
+        session = getattr(self._http_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            self._http_local.session = session
+        session.cookies.clear()
+        try:
+            return session.request(method, url, **kwargs)
+        finally:
+            session.cookies.clear()
+
+
     def _router_data(self, url: str) -> dict:
-        r = requests.get(url, headers={"User-Agent": WEB_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, timeout=15)
+        r = self._http("GET", url, headers={"User-Agent": WEB_UA, "Accept-Language": "zh-CN,zh;q=0.9"}, timeout=15)
         r.raise_for_status()
         text = r.text
         idx = text.find("_ROUTER_DATA")
@@ -987,7 +1001,7 @@ class Spider(_BaseSpider):
             last_err = None
             for reg_url in REGISTER_URLS:
                 try:
-                    resp = requests.post(reg_url, data=body, headers=hdrs, timeout=10)
+                    resp = self._http("POST", reg_url, data=body, headers=hdrs, timeout=10)
                     data = resp.json()
                     did = str(data.get("device_id_str") or data.get("device_id") or "")
                     iid = str(data.get("install_id_str") or data.get("install_id") or "")
@@ -1010,7 +1024,7 @@ class Spider(_BaseSpider):
             "lc": "101",
             "x-xs-from-web": "0",
         })
-        r = requests.post(url, data=body, headers=hdrs, timeout=timeout)
+        r = self._http("POST", url, data=body, headers=hdrs, timeout=timeout)
         if not r.text.strip():
             raise RuntimeError("上游回傳空正文（風控）")
         return r.json()
@@ -1024,7 +1038,7 @@ class Spider(_BaseSpider):
             "lc": "101",
             "x-xs-from-web": "0",
         })
-        r = requests.get(url, headers=hdrs, timeout=timeout)
+        r = self._http("GET", url, headers=hdrs, timeout=timeout)
         if not r.text.strip():
             raise RuntimeError("上游回傳空正文（風控）")
         return r.json()
@@ -1093,7 +1107,7 @@ class Spider(_BaseSpider):
             params = {"query": word}
             if page > 1:
                 params["page"] = str(page)
-            r = requests.get(
+            r = self._http("GET",
                 f"{SITE}/api/search/result",
                 params=params,
                 headers={"User-Agent": WEB_UA, "Accept": "application/json, text/plain, */*",
@@ -1341,7 +1355,7 @@ class Spider(_BaseSpider):
         # 2. Public web fallback when 360P is requested (or as fallback below)
         if quality.upper() == "360P":
             try:
-                r = requests.post(
+                r = self._http("POST",
                     f"{SITE}/api/video/protected/fallback-play-info",
                     json={"item_id": vid},
                     headers={"User-Agent": WEB_UA, "Referer": f"{SITE}/", "Origin": SITE},
@@ -1387,7 +1401,7 @@ class Spider(_BaseSpider):
             return [404, "text/plain", "stream not found"]
         try:
             if "prepared" not in stream:
-                head_r = requests.get(
+                head_r = self._http("GET",
                     stream["url"],
                     headers={"User-Agent": stream["ua"], "Range": f"bytes=0-{256 * 1024 - 1}"},
                     timeout=15,
@@ -1411,7 +1425,7 @@ class Spider(_BaseSpider):
                 if not moov_end:
                     raise ValueError("moov box not found in initial header")
                 if moov_end > len(head):
-                    extra = requests.get(
+                    extra = self._http("GET",
                         stream["url"],
                         headers={"User-Agent": stream["ua"], "Range": f"bytes={len(head)}-{moov_end - 1}"},
                         timeout=15,
@@ -1430,7 +1444,7 @@ class Spider(_BaseSpider):
                 start, end = 0, min(SEG_SIZE - 1, total - 1)
             end = min(end, start + SEG_SIZE - 1, total - 1)
 
-            seg = requests.get(
+            seg = self._http("GET",
                 stream["url"],
                 headers={"User-Agent": stream["ua"], "Range": f"bytes={start}-{end}"},
                 timeout=20,

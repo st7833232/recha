@@ -281,5 +281,50 @@ class TransportTests(unittest.TestCase):
         self.assertNotIn("secret", combined)
 
 
+    def test_idle_connection_pool_is_replaced(self):
+        first, second = Mock(), Mock()
+        p = self.spider
+        with patch.object(module.requests, "Session", side_effect=[first, second]) as factory:
+            with patch.object(module.time, "monotonic", return_value=100.0):
+                p._http("GET", self.stream["url"], timeout=4)
+            with patch.object(module.time, "monotonic", return_value=146.0):
+                p._http("GET", self.stream["url"], timeout=4)
+        self.assertEqual(factory.call_count, 2)
+        first.close.assert_called_once()
+        second.request.assert_called_once()
+
+    def test_connection_failure_does_not_replay_and_next_call_replaces_pool(self):
+        first, second = Mock(), Mock()
+        first.request.side_effect = module.requests.exceptions.ConnectionError("test")
+        with patch.object(module.requests, "Session", side_effect=[first, second]) as factory:
+            with self.assertRaises(module.requests.exceptions.ConnectionError):
+                self.spider._http("GET", self.stream["url"], timeout=4)
+            first.request.assert_called_once()
+            first.close.assert_called_once()
+            self.assertIsNone(self.spider._http_local.session)
+            self.spider._http("GET", self.stream["url"], timeout=4)
+        self.assertEqual(factory.call_count, 2)
+        second.request.assert_called_once()
+
+    def test_deadline_guard(self):
+        p = self.spider
+        self.assertFalse(p._http_budget_exhausted())
+        p._http_local.deadline = 10.0
+        with patch.object(module.time, "monotonic", return_value=9.0):
+            self.assertFalse(p._http_budget_exhausted())
+        with patch.object(module.time, "monotonic", return_value=10.0):
+            self.assertTrue(p._http_budget_exhausted())
+
+    def test_latency_percentiles_and_sample_limit(self):
+        p = self.spider
+        with self.assertLogs("hongguo.playback", level="WARNING"):
+            for number in range(1, 41):
+                result = p._record_latency("test", number * 100)
+            self.assertEqual(result, (40, 2000, 3800))
+            result = p._record_latency("test", 10000)
+        self.assertEqual(result[0], module.PERF_SAMPLE_LIMIT)
+        self.assertNotIn(100, p._perf_samples["test"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,7 +153,9 @@ READ_AHEAD_SIZE = 4 * SEG_SIZE
 READ_AHEAD_TTL = 20.0
 READ_AHEAD_TIMEOUT = 4.0
 READ_AHEAD_MIN_SEQUENTIAL = 2
-PERF_REVISION = "startup-trace-1"
+PERF_REVISION = "latency-stability-2"
+HTTP_SESSION_IDLE_LIMIT = 45.0
+PERF_SAMPLE_LIMIT = 40
 HTTP_CONNECT_LIMIT = 4.0
 DETAIL_HTTP_BUDGET = 30.0
 PLAYBACK_HTTP_BUDGET = 25.0
@@ -905,6 +907,8 @@ class Spider(_BaseSpider):
         super().__init__()
         self._lock = threading.Lock()
         self._http_local = threading.local()
+        self._perf_lock = threading.Lock()
+        self._perf_samples = {}
         self._public_cache_lock = threading.Lock()
         self._public_cache = OrderedDict()
         self._proxy_base = ""
@@ -948,6 +952,37 @@ class Spider(_BaseSpider):
 
     # ---- HTTP & SSR helpers ----
 
+    def _remaining_http_budget(self):
+        deadline = getattr(self._http_local, "deadline", None)
+        return None if deadline is None else deadline - time.monotonic()
+
+    def _http_budget_exhausted(self):
+        remaining = self._remaining_http_budget()
+        return remaining is not None and remaining <= 0.1
+
+    def _record_latency(self, category, elapsed_ms):
+        """Small process-local latency sample, without media URLs or identifiers."""
+        with self._perf_lock:
+            values = self._perf_samples.setdefault(category, [])
+            values.append(elapsed_ms)
+            del values[:-PERF_SAMPLE_LIMIT]
+            count = len(values)
+            ordered = sorted(values)
+        # Nearest-rank percentiles, useful for comparing occasional slow starts.
+        p50 = ordered[(50 * count + 99) // 100 - 1]
+        p95 = ordered[(95 * count + 99) // 100 - 1]
+        if count >= 5:
+            _LOG.warning("hongguo latency category=%s n=%d p50_ms=%d p95_ms=%d",
+                         category, count, p50, p95)
+        return count, p50, p95
+
+    def _discard_http_session(self):
+        session = getattr(self._http_local, "session", None)
+        self._http_local.session = None
+        self._http_local.session_used_at = None
+        if session is not None:
+            session.close()
+
     def _with_http_budget(self, seconds, operation, *args):
         """Soft total network budget; never leak a caller's deadline to a later request."""
         previous = getattr(self._http_local, "deadline", None)
@@ -971,13 +1006,14 @@ class Spider(_BaseSpider):
 
     def _http(self, method, url, **kwargs):
         """Reuse connections per worker; keep the old per-request cookie semantics."""
-        remaining = None
-        deadline = getattr(self._http_local, "deadline", None)
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.1:
-                raise TimeoutError("HTTP operation budget exhausted")
+        remaining = self._remaining_http_budget()
+        if remaining is not None and remaining <= 0.1:
+            raise TimeoutError("HTTP operation budget exhausted")
         session = getattr(self._http_local, "session", None)
+        used_at = getattr(self._http_local, "session_used_at", None)
+        if session is not None and used_at is not None and time.monotonic() - used_at >= HTTP_SESSION_IDLE_LIMIT:
+            self._discard_http_session()
+            session = None
         if session is None:
             session = requests.Session()
             self._http_local.session = session
@@ -1001,10 +1037,17 @@ class Spider(_BaseSpider):
             response = session.request(method, url, **kwargs)
             status = response.status_code
             return response
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+            # Do not replay requests automatically. A later caller gets a fresh connection pool.
+            self._discard_http_session()
+            raise
         finally:
             session.cookies.clear()
-            _LOG.debug("http %s status=%s elapsed_ms=%d", method, status,
-                       int((time.monotonic() - began) * 1000))
+            if getattr(self._http_local, "session", None) is session:
+                self._http_local.session_used_at = time.monotonic()
+            elapsed = int((time.monotonic() - began) * 1000)
+            log = _LOG.warning if elapsed >= 1500 else _LOG.debug
+            log("hongguo http method=%s status=%s elapsed_ms=%d", method, status, elapsed)
 
     @staticmethod
     def _public_cache_age(headers):
@@ -1266,6 +1309,8 @@ class Spider(_BaseSpider):
         # 1. Try App video_detail/v1/ (with anonymous device rotation)
         title, pic, intro, remarks, raw_eps = "", "", "", "", []
         for attempt in range(3):
+            if self._http_budget_exhausted():
+                break
             try:
                 ident = self._get_identity(fresh=(attempt > 0))
                 vd_values = {
@@ -1284,6 +1329,8 @@ class Spider(_BaseSpider):
                 }
                 res = None
                 for host in (READING_HOST, FQ_HOST_B):
+                    if self._http_budget_exhausted():
+                        break
                     try:
                         res = self._v5_post(f"{host}/novel/player/video_detail/v1/", vd_values, vd_payload, field21=312, timeout=8)
                         if res and res.get("data", {}).get("video_data", {}).get("video_list"):
@@ -1364,6 +1411,8 @@ class Spider(_BaseSpider):
     def _resolve_app_v5_list(self, vid: str, content_type: str = "1004") -> list:
         last_err = None
         for attempt in range(4):
+            if self._http_budget_exhausted():
+                raise TimeoutError("HTTP operation budget exhausted")
             ident = self._get_identity(fresh=(attempt > 0))
             open_pairs = {
                 "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
@@ -1396,6 +1445,8 @@ class Spider(_BaseSpider):
                   "video_platform": "1024", "source": "0", "from_video_id": ""}, None, 369),
             ]
             for method, base, vals, payload, f21 in routes:
+                if self._http_budget_exhausted():
+                    raise TimeoutError("HTTP operation budget exhausted")
                 try:
                     res = self._v5_post(base, vals, payload, f21) if method == "post" else self._v5_get(base, vals)
                     data = res.get("data") or {}
@@ -1466,8 +1517,10 @@ class Spider(_BaseSpider):
                         route = "loopback_proxy"
                 except ValueError:
                     pass
+        elapsed = int((time.monotonic() - began) * 1000)
         _LOG.warning("hongguo perf_revision=%s route=%s resolve_ms=%d",
-                     PERF_REVISION, route, int((time.monotonic() - began) * 1000))
+                     PERF_REVISION, route, elapsed)
+        self._record_latency("resolve_" + route, elapsed)
         return result
 
     @staticmethod
@@ -1840,8 +1893,10 @@ class Spider(_BaseSpider):
             range_ms = int((time.monotonic() - range_began) * 1000)
             dec = decrypt_partial(seg, start, stream["key"], hdr_bytes, samples)
             if cold:
+                elapsed = int((time.monotonic() - began) * 1000)
                 _LOG.warning("hongguo first_range header_ms=%d range_ms=%d total_ms=%d bytes=%d",
-                             head_ms, range_ms, int((time.monotonic() - began) * 1000), len(seg))
+                             head_ms, range_ms, elapsed, len(seg))
+                self._record_latency("first_range", elapsed)
             with self._media_cache_lock:
                 self._foreground_reads -= 1
                 foreground = False

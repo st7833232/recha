@@ -159,8 +159,8 @@ class TransportTests(unittest.TestCase):
 
     def test_initial_read_combines_zero_based_ranges(self):
         size = self.spider._initial_read_size
-        self.assertEqual(size(""), module.SEG_SIZE)
-        self.assertEqual(size("bytes=0-"), module.SEG_SIZE)
+        self.assertEqual(size(""), module.STARTUP_SEG_SIZE)
+        self.assertEqual(size("bytes=0-"), module.STARTUP_SEG_SIZE)
         self.assertEqual(size("bytes=0-524287"), 524288)
         self.assertEqual(size("bytes=0-1"), module.INITIAL_RANGE_SIZE)
         self.assertEqual(size("bytes=0-99999999"), module.SEG_SIZE)
@@ -184,6 +184,70 @@ class TransportTests(unittest.TestCase):
         with patch.object(module.requests, "Session", return_value=session):
             self.spider._with_http_budget(25, operation)
         self.assertIsNone(self.spider._http_local.request_count)
+
+
+    def test_segment_size_only_grows_when_data_is_ready(self):
+        p = self.spider
+        self.assertEqual(p._segment_limit(self.stream, "bytes=0-", True), module.STARTUP_SEG_SIZE)
+        self.assertEqual(p._segment_limit(self.stream, "bytes=0-999999", True), module.SEG_SIZE)
+        self.assertEqual(p._segment_limit(self.stream, "bytes=524288-", False), module.SEG_SIZE)
+        p._ahead_range = (self.stream, 524288, b"x" * module.WARM_SEG_SIZE,
+                          module.time.monotonic() + 20)
+        self.assertEqual(p._segment_limit(self.stream, "bytes=524288-", False), module.WARM_SEG_SIZE)
+        self.assertEqual(p._segment_limit(self.stream, "bytes=524288-524300", False), module.SEG_SIZE)
+        self.assertEqual(p._requested_range("bytes=0-", module.SEG_SIZE * 5, module.STARTUP_SEG_SIZE),
+                         (0, module.STARTUP_SEG_SIZE - 1))
+
+    def test_ahead_hit_and_partial_hit_preserve_exact_offsets(self):
+        p = self.spider
+        p._ahead_range = (self.stream, 4, b"efgh", module.time.monotonic() + 20)
+        with patch.object(p, "_read_media_range", return_value=(b"ij", 20)) as fetch:
+            self.assertEqual(p._read_with_initial_range(self.stream, 5, 7, 20), b"fgh")
+            fetch.assert_not_called()
+            self.assertEqual(p._read_with_initial_range(self.stream, 6, 9, 20), b"ghij")
+            fetch.assert_called_once_with(self.stream, 8, 9, 20)
+
+    def test_expired_ahead_does_not_serve_bytes(self):
+        p = self.spider
+        p._ahead_range = (self.stream, 4, b"efgh", module.time.monotonic() - 1)
+        with patch.object(p, "_read_media_range", return_value=(b"xy", 20)) as fetch:
+            self.assertEqual(p._read_with_initial_range(self.stream, 4, 5, 20), b"xy")
+            fetch.assert_called_once_with(self.stream, 4, 5, 20)
+        self.assertIsNone(p._ahead_range)
+
+    def test_read_ahead_is_bounded_and_cancelled_on_switch(self):
+        p = self.spider
+        generation = p._activate_media_cache(self.stream)
+        total = module.SEG_SIZE * 12
+        with patch.object(p, "_read_media_range",
+                          side_effect=lambda stream, start, end, timeout: (b"x" * (end - start + 1), total)) as fetch:
+            p._fill_ahead(self.stream, generation, module.SEG_SIZE, total)
+            self.assertEqual(fetch.call_count, 4)
+            self.assertEqual(len(p._ahead_range[2]), module.READ_AHEAD_SIZE)
+            p._activate_media_cache(dict(self.stream))
+            self.assertIsNone(p._ahead_range)
+            p._fill_ahead(self.stream, generation, module.SEG_SIZE, total)
+            self.assertEqual(fetch.call_count, 4)
+
+    def test_seek_invalidates_old_window_and_does_not_start_speculation(self):
+        p = self.spider
+        generation = p._activate_media_cache(self.stream)
+        p._last_media_end = module.SEG_SIZE - 1
+        p._ahead_range = (self.stream, module.SEG_SIZE, b"x" * module.SEG_SIZE,
+                          module.time.monotonic() + 20)
+        with patch.object(module.threading, "Thread") as worker:
+            p._note_media_read(self.stream, generation, 5 * module.SEG_SIZE,
+                               6 * module.SEG_SIZE - 1, 10 * module.SEG_SIZE)
+        worker.assert_not_called()
+        self.assertIsNone(p._ahead_range)
+        self.assertNotEqual(p._cache_generation, generation)
+
+    def test_first_small_probe_does_not_start_speculation(self):
+        p = self.spider
+        generation = p._activate_media_cache(self.stream)
+        with patch.object(module.threading, "Thread") as worker:
+            p._note_media_read(self.stream, generation, 0, 1, module.SEG_SIZE * 5)
+        worker.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -147,6 +147,11 @@ CATEGORY_FILTERS = [
 
 SEG_SIZE = 1024 * 1024
 INITIAL_RANGE_SIZE = 256 * 1024
+STARTUP_SEG_SIZE = 512 * 1024
+WARM_SEG_SIZE = 2 * SEG_SIZE
+READ_AHEAD_SIZE = 4 * SEG_SIZE
+READ_AHEAD_TTL = 20.0
+READ_AHEAD_TIMEOUT = 4.0
 HTTP_CONNECT_LIMIT = 4.0
 DETAIL_HTTP_BUDGET = 30.0
 PLAYBACK_HTTP_BUDGET = 25.0
@@ -903,8 +908,14 @@ class Spider(_BaseSpider):
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
-        # At most one initial upstream range (up to SEG_SIZE) is retained.
+        # One active stream, one initial prefix and one bounded forward window.
+        self._media_cache_lock = threading.Lock()
+        self._cache_stream = None
+        self._cache_generation = 0
         self._initial_range = None
+        self._ahead_range = None
+        self._last_media_end = None
+        self._ahead_worker = None
         self._nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
         self._started_ms = int(time.time() * 1000)
 
@@ -1432,6 +1443,7 @@ class Spider(_BaseSpider):
         return streams[0]
 
     def playerContent(self, flag, id, vipFlags=None):
+        self._activate_media_cache(None)
         return self._with_http_budget(PLAYBACK_HTTP_BUDGET, self._player_content, flag, id, vipFlags)
 
     def _player_content(self, flag, id, vipFlags=None):
@@ -1545,11 +1557,37 @@ class Spider(_BaseSpider):
                 raise ValueError("truncated media range")
             return bytes(result), total
 
+    def _activate_media_cache(self, stream):
+        with self._media_cache_lock:
+            if self._cache_stream is stream:
+                return self._cache_generation
+            self._cache_generation += 1
+            self._cache_stream = stream
+            self._initial_range = None
+            self._ahead_range = None
+            self._last_media_end = None
+            return self._cache_generation
+
+    def _fresh_ahead_locked(self, stream):
+        entry = self._ahead_range
+        if entry is None or entry[0] is not stream:
+            return None
+        if time.monotonic() >= entry[3]:
+            self._ahead_range = None
+            return None
+        return entry
+
     def _read_with_initial_range(self, stream, start, end, total):
-        prefix = self._initial_range
+        with self._media_cache_lock:
+            prefix = self._initial_range
+            ahead = self._fresh_ahead_locked(stream)
         data = b""
         if prefix is not None and prefix[0] is stream and start < len(prefix[1]):
             data = prefix[1][start:min(end + 1, len(prefix[1]))]
+        next_start = start + len(data)
+        if ahead is not None and ahead[1] <= next_start < ahead[1] + len(ahead[2]):
+            offset = next_start - ahead[1]
+            data += ahead[2][offset:offset + end - next_start + 1]
         next_start = start + len(data)
         if next_start <= end:
             remaining, actual_total = self._read_media_range(stream, next_start, end, 20)
@@ -1558,11 +1596,105 @@ class Spider(_BaseSpider):
             data += remaining
         return data
 
+    def _fill_ahead(self, stream, generation, first, total):
+        """Best effort, one worker, never hold the cache lock during a network call."""
+        stop = min(first + READ_AHEAD_SIZE, total)
+        position = first
+        try:
+            while position < stop:
+                with self._media_cache_lock:
+                    if generation != self._cache_generation or self._cache_stream is not stream:
+                        return
+                    # A foreground read already went past this chunk. Do not duplicate it.
+                    if self._last_media_end is not None and position <= self._last_media_end:
+                        position = self._last_media_end + 1
+                        continue
+                end = min(position + SEG_SIZE, stop) - 1
+                data, actual_total = self._read_media_range(stream, position, end, READ_AHEAD_TIMEOUT)
+                if actual_total != total or len(data) != end - position + 1:
+                    return
+                with self._media_cache_lock:
+                    if generation != self._cache_generation or self._cache_stream is not stream:
+                        return
+                    entry = self._fresh_ahead_locked(stream)
+                    if entry is not None and entry[1] + len(entry[2]) == position:
+                        # Keep a contiguous rolling window, with a hard 4 MiB limit.
+                        joined = entry[2] + data
+                        trim = max(0, len(joined) - READ_AHEAD_SIZE)
+                        self._ahead_range = (stream, entry[1] + trim, joined[trim:],
+                                             time.monotonic() + READ_AHEAD_TTL)
+                    else:
+                        self._ahead_range = (stream, position, data, time.monotonic() + READ_AHEAD_TTL)
+                position = end + 1
+        except Exception:
+            # A speculative miss never changes the foreground response or retries.
+            return
+        finally:
+            session = getattr(self._http_local, "session", None)
+            # This worker owns its own session; release it when its batch ends.
+            if session is not None and threading.current_thread() is self._ahead_worker:
+                session.close()
+                self._http_local.session = None
+
+    def _note_media_read(self, stream, generation, start, end, total):
+        if end - start + 1 < INITIAL_RANGE_SIZE:
+            return
+        with self._media_cache_lock:
+            if self._cache_stream is not stream or self._cache_generation != generation:
+                return
+            previous = self._last_media_end
+            if previous is not None and start != previous + 1:
+                if start <= previous and end >= previous:
+                    # Repeated/overlapping player reads need not discard the window.
+                    self._last_media_end = max(previous, end)
+                    return
+                self._cache_generation += 1
+                self._ahead_range = None
+                self._last_media_end = end
+                return
+            self._last_media_end = end
+            if previous is None and start != 0:
+                return
+            if self._ahead_worker is not None and self._ahead_worker.is_alive():
+                return
+            first = end + 1
+            entry = self._fresh_ahead_locked(stream)
+            if entry is not None and entry[1] <= first <= entry[1] + len(entry[2]):
+                available = entry[1] + len(entry[2]) - first
+                if available >= WARM_SEG_SIZE:
+                    return
+                first += available
+            if first >= total:
+                return
+            worker = threading.Thread(target=self._fill_ahead,
+                                      args=(stream, self._cache_generation, first, total),
+                                      name="hongguo-read-ahead", daemon=True)
+            self._ahead_worker = worker
+            worker.start()
+
+    def _segment_limit(self, stream, rng, cold):
+        # An explicit end remains subject to the previous 1 MiB cap. Only a zero-based
+        # open-ended startup request shrinks; warm growth requires bytes already in RAM.
+        match = re.fullmatch(r"bytes=(\d+)-", rng.strip(), re.I)
+        if not rng:
+            start = 0
+        elif match:
+            start = int(match.group(1))
+        else:
+            return SEG_SIZE
+        if cold and start == 0:
+            return STARTUP_SEG_SIZE
+        with self._media_cache_lock:
+            entry = self._fresh_ahead_locked(stream)
+            if entry is not None and entry[1] <= start and start + WARM_SEG_SIZE <= entry[1] + len(entry[2]):
+                return WARM_SEG_SIZE
+        return SEG_SIZE
+
     @staticmethod
-    def _requested_range(rng, total):
+    def _requested_range(rng, total, limit=SEG_SIZE):
         """Return a bounded inclusive byte interval; suffix lengths are not end offsets."""
         if not rng:
-            return 0, min(SEG_SIZE - 1, total - 1)
+            return 0, min(limit - 1, total - 1)
         match = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip(), re.I)
         if not match:
             return total, total - 1
@@ -1571,22 +1703,22 @@ class Spider(_BaseSpider):
             if not last or int(last) <= 0:
                 return total, total - 1
             start = max(0, total - int(last))
-            return start, min(start + SEG_SIZE - 1, total - 1)
+            return start, min(start + limit - 1, total - 1)
         start = int(first)
         end = int(last) if last else total - 1
-        return start, min(end, start + SEG_SIZE - 1, total - 1)
+        return start, min(end, start + limit - 1, total - 1)
 
     @staticmethod
     def _initial_read_size(rng):
         """Combine a zero-based first media request with the metadata read, within one segment."""
         if not rng:
-            return SEG_SIZE
+            return STARTUP_SEG_SIZE
         match = re.fullmatch(r"bytes=0+-(\d*)", rng.strip(), re.I)
         if not match:
             return INITIAL_RANGE_SIZE
         end = match.group(1)
         if not end:
-            return SEG_SIZE
+            return STARTUP_SEG_SIZE
         return min(SEG_SIZE, max(INITIAL_RANGE_SIZE, int(end) + 1))
 
     def localProxy(self, param):
@@ -1594,6 +1726,7 @@ class Spider(_BaseSpider):
         stream = self._streams.get(vid)
         if not stream:
             return [404, "text/plain", "stream not found"]
+        generation = self._activate_media_cache(stream)
         rng = str(param.get("range") or param.get("Range") or "")
         cold = "prepared" not in stream
         began = time.monotonic()
@@ -1624,11 +1757,13 @@ class Spider(_BaseSpider):
                     head += extra
                 hdr_bytes, samples = prepare_cenc_header(head[:moov_end], stream["key"], stream["codec"])
                 stream["prepared"] = (total, hdr_bytes, samples)
-                self._initial_range = (stream, initial)
+                with self._media_cache_lock:
+                    if self._cache_stream is stream and self._cache_generation == generation:
+                        self._initial_range = (stream, initial)
                 head_ms = int((time.monotonic() - began) * 1000)
 
             total, hdr_bytes, samples = stream["prepared"]
-            start, end = self._requested_range(rng, total)
+            start, end = self._requested_range(rng, total, self._segment_limit(stream, rng, cold))
 
             if start >= total or end < start:
                 return [416, "text/plain", "invalid media range", {"Content-Range": f"bytes */{total}"}]
@@ -1639,6 +1774,7 @@ class Spider(_BaseSpider):
             if cold:
                 _LOG.warning("hongguo first_range header_ms=%d range_ms=%d total_ms=%d bytes=%d",
                              head_ms, range_ms, int((time.monotonic() - began) * 1000), len(seg))
+            self._note_media_read(stream, generation, start, end, total)
             return [206, "video/mp4", dec, {
                 "Content-Range": f"bytes {start}-{end}/{total}",
                 "Accept-Ranges": "bytes",

@@ -1456,12 +1456,16 @@ class Spider(_BaseSpider):
         url = result.get("url") if isinstance(result, dict) else None
         route = "failed"
         if isinstance(url, str) and url:
-            if url.startswith(self.getProxyUrl()):
-                route = "python_proxy"
-            elif self._proxy_base and url.startswith(self._proxy_base + "/"):
+            if self._proxy_base and url.startswith(self._proxy_base + "/"):
                 route = "external_proxy"
             else:
                 route = "direct"
+                # Logging must not call the Android bridge a second time or affect playback.
+                try:
+                    if urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1"):
+                        route = "loopback_proxy"
+                except ValueError:
+                    pass
         _LOG.warning("hongguo perf_revision=%s route=%s resolve_ms=%d",
                      PERF_REVISION, route, int((time.monotonic() - began) * 1000))
         return result

@@ -267,8 +267,7 @@ class Spider(Spider):
     def playerContent(self, flag, pid, vipFlags):
         result = {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}
         if not isinstance(pid, str) or not pid:
-            print('[MissAV] Missing playback ID')
-            return result
+            raise RuntimeError('Playback P01: missing episode ID')
 
         if pid.startswith('page:'):
             page_id = urllib.parse.unquote(pid[5:])
@@ -276,24 +275,18 @@ class Spider(Spider):
             parsed = urllib.parse.urlsplit(page_url)
             origin = urllib.parse.urlsplit(self.home_url)
             if parsed.scheme != origin.scheme or parsed.netloc != origin.netloc:
-                print('[MissAV] Invalid detail page origin')
-                return result
+                raise RuntimeError('Playback P02: unexpected page origin')
 
-            page = self.api_req(page_url)
-            if page == 'False':
-                return result
+            page = self.api_req(page_url, strict=True)
             candidates = self._playlist_candidates(page)
             if not candidates:
-                print('[MissAV] No HLS candidates in detail page')
-                return result
+                raise RuntimeError('Playback P03: no HLS URL found in page')
 
-            # Let the actual player open the stream. No redundant blocking
-            # playlist probe, which may reject a stream the player can open.
             pid = candidates[0]
+            print(f'[MissAV] Playback P05: HLS URL resolved; candidates={len(candidates)}')
 
         if not pid.startswith(('https://', 'http://')):
-            print('[MissAV] Invalid playback URL')
-            return result
+            raise RuntimeError('Playback P04: invalid media URL')
         result["url"] = pid
         return result
 
@@ -303,15 +296,21 @@ class Spider(Spider):
     def destroy(self):
         return '正在Destroy'
 
-    def api_req(self, url):
+    def api_req(self, url, strict=False):
         try:
             request = urllib.request.Request(url, headers=self.headers)
             with urllib.request.urlopen(request, timeout=12) as response:
                 return response.read().decode('utf-8', errors='replace')
         except urllib.error.HTTPError as exc:
-            print(f'[MissAV] Page HTTP {exc.code}')
+            message = f'Playback N01: page HTTP {exc.code}'
+            if strict:
+                raise RuntimeError(message) from None
+            print('[MissAV] ' + message)
         except (OSError, ValueError) as exc:
-            print(f'[MissAV] Page request failed: {type(exc).__name__}')
+            message = f'Playback N02: page request failed ({type(exc).__name__})'
+            if strict:
+                raise RuntimeError(message) from None
+            print('[MissAV] ' + message)
         return 'False'
 
 

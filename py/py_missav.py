@@ -223,13 +223,77 @@ class Spider(Spider):
             "Accept": "*/*",
         }
 
+    @staticmethod
+    def _js_string(literal):
+        """Read a JS string literal without executing code."""
+        escapes = {'n': '\n', 'r': '\r', 't': '\t', 'b': '\b',
+                   'f': '\f', 'v': '\v', '0': '\0'}
+        def replace(match):
+            code = match.group(0)[1:]
+            if code.startswith(('u', 'x')) and len(code) in (3, 5):
+                return chr(int(code[1:], 16))
+            if code in ('\n', '\r', '\r\n'):
+                return ''
+            return escapes.get(code, code)
+        return re.sub(r'\\(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|[\s\S])',
+                      replace, literal[1:-1])
+
+    @classmethod
+    def _unpack_script(cls, script):
+        if len(script) > 262144 or not re.search(
+                r'eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)', script):
+            return ''
+        quoted = r'''(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")'''
+        match = re.search(r'\}\s*\(\s*(' + quoted + r')\s*,\s*(\d{1,3})\s*,\s*(\d{1,5})\s*,\s*(' + quoted + r')\s*\.split\(\s*[\'"]\|[\'"]\s*\)', script, re.DOTALL)
+        if not match:
+            return ''
+        radix, count = int(match[2]), int(match[3])
+        if not 2 <= radix <= 62 or not 0 <= count <= 4096:
+            return ''
+        alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        words = cls._js_string(match[4]).split('|')
+        def key(number):
+            token = alphabet[number % radix]
+            while number >= radix:
+                number //= radix
+                token = alphabet[number % radix] + token
+            return token
+        table = {key(i): word for i, word in enumerate(words[:count]) if word}
+        payload = cls._js_string(match[1])
+        parts, offset, size = [], 0, 0
+        for item in re.finditer(r'\b\w+\b', payload, re.ASCII):
+            chunk = payload[offset:item.start()] + table.get(item.group(), item.group())
+            size += len(chunk)
+            if size > 524288:
+                return ''
+            parts.append(chunk)
+            offset = item.end()
+        tail = payload[offset:]
+        if size + len(tail) > 524288:
+            return ''
+        parts.append(tail)
+        return ''.join(parts)
+
     def _playlist_candidates(self, page):
-        # Prefer complete, explicitly published HLS URLs.
-        page = html.unescape(page).replace(r'\/', '/')
-        candidates = re.findall(
-            r"""https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?""",
-            page, flags=re.IGNORECASE
-        )
+        # Inspect static packed source declarations, not browser sessions.
+        # Reference: vget-cli extraction/base.py and extraction/missav.py.
+        pattern = r'''https?://[^\s"'<>\\]+?\.m3u8(?:\?[^\s"'<>\\]*)?'''
+        candidates = []
+        def collect(text):
+            text = html.unescape(text).replace(r'\/', '/')
+            for match in re.finditer(pattern, text, flags=re.IGNORECASE):
+                url = match.group()
+                try:
+                    parsed = urllib.parse.urlsplit(url)
+                    if parsed.hostname and not parsed.username and not parsed.password:
+                        candidates.append(url)
+                except ValueError:
+                    continue
+        for script in re.finditer(r'<script\b[^>]*>(.*?)</script\s*>', page, re.I | re.S):
+            unpacked = self._unpack_script(script.group(1))
+            if unpacked:
+                collect(unpacked)
+        collect(page)
         return list(dict.fromkeys(candidates))
 
     def detailContent(self, did):
@@ -368,7 +432,7 @@ class Spider(Spider):
             candidates = self._playlist_candidates(page)
             if not candidates:
                 raise RuntimeError(
-                    'Playback P03: no explicit HLS URL in page; '
+                    'Playback P03: no HLS URL in static or packed page declarations; '
                     'source must provide a supported playback endpoint')
 
             failures = []

@@ -16,7 +16,7 @@ class Spider(Spider):
         self.headers = {"User-Agent":self.ua,"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":"https://hd28.huadutx.com/","Accept-Language":"zh-CN,zh;q=0.9"}
         self.host = self._domain()
         self.headers["Referer"] = self.host
-        self.mheaders = {"User-Agent":"Linux; Android 12; Pixel 3 XL) AppleWebKit/537.36 Chrome/98.0.4758.101 Mobile Safari/537.36"}
+        self.mheaders = {"User-Agent":"Mozilla/5.0 (Linux; Android 12; Pixel 3 XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/98.0.4758.101 Mobile Safari/537.36"}
         self.fallback = [
             {"type_id":"/vodshow/1-----------.html","type_name":"中文字幕"},
             {"type_id":"/vodshow/2-----------.html","type_name":"无字幕"},
@@ -35,18 +35,21 @@ class Spider(Spider):
             {"type_id":"/vodshow/15-----------.html","type_name":"3D动漫"},
             {"type_id":"/vodshow/16-----------.html","type_name":"AI短剧"}
         ]
-    def _get(self, url):
+    def _get(self, url, fresh=False, referer=None):
         # Do not cache transient 4xx/5xx, timeouts or empty responses forever.
         if not url or not url.startswith(("https://", "http://")): return ""
-        if url in self.cache: return self.cache[url]
+        if not fresh and url in self.cache: return self.cache[url]
         try:
-            r = self.session.get(url, headers=self.headers, timeout=(5, 10),
+            headers = dict(self.headers)
+            if referer: headers["Referer"] = referer
+            r = self.session.get(url, headers=headers, timeout=(5, 10),
                                  verify=False, allow_redirects=True)
             r.raise_for_status()
             body = r.text
             if not body or not body.strip(): return ""
-            if len(self.cache) >= 100: self.cache.pop(next(iter(self.cache)))
-            self.cache[url] = body
+            if not fresh:
+                if len(self.cache) >= 100: self.cache.pop(next(iter(self.cache)))
+                self.cache[url] = body
             return body
         except requests.RequestException:
             return ""
@@ -159,9 +162,66 @@ class Spider(Spider):
         base = cid.split("---.html")[0] if "---.html" in cid else cid.replace(".html","")
         items = self._videos(self._get(self._fix(f"{base}{pg}---.html")))
         return {"page":pg,"pagecount":9999,"limit":90,"total":999999,"list":items}
-    def detailContent(self, ids):
+    def _play_page(self, text, page):
+        links = []
+        for tag in re.findall(r'<a\b[^>]*>', text, re.I | re.S):
+            href = self._attr(tag, 'href')
+            if not href: continue
+            url = urllib.parse.urljoin(page, href)
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme not in ('http', 'https') or not parts.netloc: continue
+            if parts.netloc != urllib.parse.urlsplit(page).netloc: continue
+            classes = self._attr(tag, 'class').split()
+            if re.search(r'/vodplay(?:/|[-.])', parts.path, re.I):
+                return url
+            if 'btn-primary' in classes and url != page:
+                links.append(url)
+        return links[0] if links else page
+
+    @staticmethod
+    def _decode_media(value, encrypt=None):
+        if not isinstance(value, str): return ''
+        value = html.unescape(value.strip()).replace(r'\/', '/')
+        def valid(v):
+            try:
+                p = urllib.parse.urlsplit(v)
+                return v if p.scheme in ('http', 'https') and p.netloc and not any(c.isspace() for c in v) else ''
+            except ValueError:
+                return ''
+        # Preserve signed raw URLs; only decode if needed.
+        if valid(value): return value
+        if value.startswith('//'): return valid('https:' + value)
+        if str(encrypt) != '2':
+            decoded = urllib.parse.unquote(value)
+            if valid(decoded): return decoded
+            if decoded.startswith('//'): return valid('https:' + decoded)
+        try:
+            encoded = urllib.parse.unquote(value)
+            decoded = base64.b64decode(encoded + '=' * (-len(encoded) % 4), altchars=b'-_', validate=True).decode('utf-8')
+            decoded = urllib.parse.unquote(decoded)
+            return valid('https:' + decoded if decoded.startswith('//') else decoded)
+        except (ValueError, UnicodeError):
+            return ''
+
+    def _media_from_page(self, text):
+        decoder = json.JSONDecoder()
+        for m in re.finditer(r'\bplayer_[\w]+\s*=\s*(?=\{)', text, re.I):
+            try:
+                data, _ = decoder.raw_decode(text[m.end():])
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                url = self._decode_media(data.get('url'), data.get('encrypt'))
+                if url: return url
+        # Only accept recognizable media resources outside a player object.
+        for m in re.finditer(r'"url"\s*:\s*("(?:\\.|[^"\\])*")', text):
+            try:
+                url = self._decode_media(json.loads(m.group(1)))
+            except ValueError:
+                continue
+            if url and re.search(r'\.(?:m3u8|mp4|flv|webm|mov|m4v|ts)
         did = self._fix(ids[0])
-        text = html.unescape(self._get(did))
+        text = html.unescape(self._get(did, fresh=True))
         name = self._txt(self._mid(text, "<h1", "</h1>")) or self._txt(self._mid(text, "标题：", "</span>"))
         pic = self._pic(text)
         content = name or ""
@@ -179,9 +239,15 @@ class Spider(Spider):
     def searchContent(self, key, quick, pg="1"):
         return self.searchContentPage(key, quick, pg)
     def playerContent(self, flag, id, vipFlags):
-        text = self._get(id)
-        u = self._mid(text, '"","url":"', '"') or self._mid(text, '"url":"', '"')
-        if u:
-            try: u = urllib.parse.unquote(base64.b64decode(u).decode("utf-8"))
-            except Exception: u = urllib.parse.unquote(u)
-        return {"parse":0 if u else 1,"playUrl":"","url":u or id,"header":self.mheaders}
+        page = self._fix(id)
+        text = self._get(page, fresh=True)
+        u = self._media_from_page(text)
+        if not u and 'voddetail' in urllib.parse.urlsplit(page).path.lower():
+            play = self._play_page(text, page)
+            if play != page:
+                text = self._get(play, fresh=True, referer=page)
+                page = play
+                u = self._media_from_page(text)
+        headers = dict(self.mheaders)
+        headers["Referer"] = page
+        return {"parse":0 if u else 1,"playUrl":"","url":u or page,"header":headers}

@@ -302,6 +302,21 @@ class Spider(Spider):
             'jx': 0
         }
 
+    def _probe_hls(self, url, headers):
+        try:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=3) as response:
+                prefix = response.read(1024)
+                if prefix.startswith(b'\xef\xbb\xbf'):
+                    prefix = prefix[3:]
+                if prefix.lstrip().startswith(b'#EXTM3U'):
+                    return 'OK'
+                return 'not HLS'
+        except urllib.error.HTTPError as exc:
+            return f'HTTP {exc.code}'
+        except (OSError, ValueError) as exc:
+            return type(exc).__name__
+
     def playerContent(self, flag, pid, vipFlags):
         result = {"url": "", "header": self._play_headers(), "parse": 0, "jx": 0}
         if not isinstance(pid, str) or not pid:
@@ -316,8 +331,18 @@ class Spider(Spider):
             if not candidates:
                 raise RuntimeError('Playback P03: no HLS URL found in page')
 
-            pid = candidates[0]
-            print(f'[MissAV] Playback P05: HLS URL resolved; candidates={len(candidates)}')
+            failures = []
+            for candidate in candidates[:3]:
+                status = self._probe_hls(candidate, result["header"])
+                if status == 'OK':
+                    pid = candidate
+                    break
+                failures.append(status)
+            else:
+                raise RuntimeError(
+                    'Playback P06: HLS validation failed (' +
+                    ', '.join(failures) + ')')
+            print('[MissAV] Playback P05: HLS manifest validated')
 
         if not pid.startswith(('https://', 'http://')):
             raise RuntimeError('Playback P04: invalid media URL')

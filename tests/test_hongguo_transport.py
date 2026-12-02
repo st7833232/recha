@@ -250,5 +250,36 @@ class TransportTests(unittest.TestCase):
         worker.assert_not_called()
 
 
+    def test_first_large_read_does_not_launch_background_worker(self):
+        p = self.spider
+        generation = p._activate_media_cache(self.stream)
+        with patch.object(module.threading, "Thread") as worker:
+            p._note_media_read(self.stream, generation, 0, module.STARTUP_SEG_SIZE - 1, module.SEG_SIZE * 8)
+            worker.assert_not_called()
+            p._note_media_read(self.stream, generation, module.STARTUP_SEG_SIZE,
+                               module.STARTUP_SEG_SIZE + module.SEG_SIZE - 1, module.SEG_SIZE * 8)
+            worker.assert_called_once()
+
+    def test_speculation_stops_when_foreground_is_busy(self):
+        p = self.spider
+        generation = p._activate_media_cache(self.stream)
+        p._foreground_reads = 1
+        with patch.object(p, "_read_media_range") as fetch:
+            p._fill_ahead(self.stream, generation, module.SEG_SIZE, module.SEG_SIZE * 8)
+        fetch.assert_not_called()
+
+    def test_player_logs_direct_route_without_logging_url(self):
+        p = self.spider
+        with patch.object(p, "_player_content", return_value={"parse": 0, "url": "https://example.invalid/secret"}):
+            # A mock does not have the function name used in the production timing wrapper.
+            p._player_content.__name__ = "_player_content"
+            with self.assertLogs("hongguo.playback", level="WARNING") as logs:
+                p.playerContent("", "123")
+        combined = " ".join(logs.output)
+        self.assertIn("route=direct", combined)
+        self.assertIn("perf_revision=", combined)
+        self.assertNotIn("secret", combined)
+
+
 if __name__ == "__main__":
     unittest.main()

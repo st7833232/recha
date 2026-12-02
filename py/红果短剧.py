@@ -152,6 +152,8 @@ WARM_SEG_SIZE = 2 * SEG_SIZE
 READ_AHEAD_SIZE = 4 * SEG_SIZE
 READ_AHEAD_TTL = 20.0
 READ_AHEAD_TIMEOUT = 4.0
+READ_AHEAD_MIN_SEQUENTIAL = 2
+PERF_REVISION = "startup-trace-1"
 HTTP_CONNECT_LIMIT = 4.0
 DETAIL_HTTP_BUDGET = 30.0
 PLAYBACK_HTTP_BUDGET = 25.0
@@ -915,6 +917,8 @@ class Spider(_BaseSpider):
         self._initial_range = None
         self._ahead_range = None
         self._last_media_end = None
+        self._sequential_reads = 0
+        self._foreground_reads = 0
         self._ahead_worker = None
         self._nonce = base64.urlsafe_b64encode(os.urandom(18)).decode("ascii").rstrip("=")
         self._started_ms = int(time.time() * 1000)
@@ -931,6 +935,7 @@ class Spider(_BaseSpider):
                 pass
         elif isinstance(extend, str) and extend.strip().startswith("http"):
             self._proxy_base = extend.strip().rstrip("/")
+        _LOG.warning("hongguo perf_revision=%s initialized", PERF_REVISION)
 
     def getDependence(self):
         return []
@@ -960,7 +965,7 @@ class Spider(_BaseSpider):
             elapsed = int((time.monotonic() - began) * 1000)
             # Warning for slow paths so Android runtimes using the default Python log level
             # can capture it; no URLs, request bodies or credentials are included.
-            log = _LOG.warning if elapsed >= 1000 else _LOG.debug
+            log = _LOG.warning if elapsed >= 1000 or operation.__name__ == "_player_content" else _LOG.debug
             log("hongguo operation=%s elapsed_ms=%d requests=%d",
                 operation.__name__, elapsed, count)
 
@@ -1446,7 +1451,20 @@ class Spider(_BaseSpider):
 
     def playerContent(self, flag, id, vipFlags=None):
         self._activate_media_cache(None)
-        return self._with_http_budget(PLAYBACK_HTTP_BUDGET, self._player_content, flag, id, vipFlags)
+        began = time.monotonic()
+        result = self._with_http_budget(PLAYBACK_HTTP_BUDGET, self._player_content, flag, id, vipFlags)
+        url = result.get("url") if isinstance(result, dict) else None
+        route = "failed"
+        if isinstance(url, str) and url:
+            if url.startswith(self.getProxyUrl()):
+                route = "python_proxy"
+            elif self._proxy_base and url.startswith(self._proxy_base + "/"):
+                route = "external_proxy"
+            else:
+                route = "direct"
+        _LOG.warning("hongguo perf_revision=%s route=%s resolve_ms=%d",
+                     PERF_REVISION, route, int((time.monotonic() - began) * 1000))
+        return result
 
     @staticmethod
     def _validated_public_url(info):
@@ -1600,6 +1618,7 @@ class Spider(_BaseSpider):
             self._initial_range = None
             self._ahead_range = None
             self._last_media_end = None
+            self._sequential_reads = 0
             return self._cache_generation
 
     def _fresh_ahead_locked(self, stream):
@@ -1638,6 +1657,9 @@ class Spider(_BaseSpider):
             while position < stop:
                 with self._media_cache_lock:
                     if generation != self._cache_generation or self._cache_stream is not stream:
+                        return
+                    # No new speculative request while foreground bytes are being obtained.
+                    if self._foreground_reads:
                         return
                     # A foreground read already went past this chunk. Do not duplicate it.
                     if self._last_media_end is not None and position <= self._last_media_end:
@@ -1685,9 +1707,14 @@ class Spider(_BaseSpider):
                 self._cache_generation += 1
                 self._ahead_range = None
                 self._last_media_end = end
+                self._sequential_reads = 1
                 return
             self._last_media_end = end
+            self._sequential_reads += 1
             if previous is None and start != 0:
+                return
+            # The first response alone is not proof that playback is underway.
+            if self._sequential_reads < READ_AHEAD_MIN_SEQUENTIAL or self._foreground_reads:
                 return
             if self._ahead_worker is not None and self._ahead_worker.is_alive():
                 return
@@ -1766,6 +1793,9 @@ class Spider(_BaseSpider):
         began = time.monotonic()
         head_ms = 0
         range_ms = 0
+        foreground = True
+        with self._media_cache_lock:
+            self._foreground_reads += 1
         try:
             if cold:
                 head, total = self._read_media_range(stream, 0, self._initial_read_size(rng) - 1, 15)
@@ -1808,6 +1838,9 @@ class Spider(_BaseSpider):
             if cold:
                 _LOG.warning("hongguo first_range header_ms=%d range_ms=%d total_ms=%d bytes=%d",
                              head_ms, range_ms, int((time.monotonic() - began) * 1000), len(seg))
+            with self._media_cache_lock:
+                self._foreground_reads -= 1
+                foreground = False
             self._note_media_read(stream, generation, start, end, total)
             return [206, "video/mp4", dec, {
                 "Content-Range": f"bytes {start}-{end}/{total}",
@@ -1819,3 +1852,7 @@ class Spider(_BaseSpider):
                 _LOG.warning("hongguo first_range failed elapsed_ms=%d error_type=%s",
                              int((time.monotonic() - began) * 1000), type(exc).__name__)
             return [502, "text/plain", f"proxy error: {exc}"]
+        finally:
+            if foreground:
+                with self._media_cache_lock:
+                    self._foreground_reads -= 1

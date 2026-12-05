@@ -182,7 +182,7 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v14-catalog-bounded-parallel'
+    VERSION = '2026-12-05-v15-category-route'
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
@@ -231,6 +231,7 @@ class Spider(BaseSpider):
         self._catalog_lock = threading.RLock()
         self._catalog_cache = {}
         self._catalog_diagnostics = {}
+        self._category_route_modes = {}
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
     @staticmethod
@@ -678,7 +679,7 @@ class Spider(BaseSpider):
         slugs = [slug for _, slug in self.CATEGORIES if not slug.startswith('rank:')]
 
         def fetch_slug_tags(slug):
-            data = self._get_json(self._videos_query_path(slug, 1, size=self.CATALOG_SCAN_SIZE))
+            data = self._catalog_page(slug, 1, size=self.CATALOG_SCAN_SIZE)
             entries = data.get('items') if isinstance(data, dict) else None
             count = Counter()
             for item in (entries if isinstance(entries, list) else []):
@@ -738,6 +739,40 @@ class Spider(BaseSpider):
             q['is_original'] = 1
         return '/api/videos?' + urlencode(q)
 
+    def _catalog_page(self, tid, page, sort='latest', size=20):
+        # HGhub documents a distinct channel endpoint. Its sort/tab options
+        # may be ignored, so use it only for the default channel listing.
+        # Keep a single endpoint per catalog scan: switching mid-pagination
+        # would mix incompatible page orders.
+        self._ready()
+        route = self.CATEGORY_ROUTES.get(tid)
+        key = (tid, sort, size)
+        legacy = self._videos_query_path(tid, page, sort, size=size)
+        if not route or sort != 'latest':
+            return self._get_json(legacy)
+        now = time.monotonic()
+        with self._lock:
+            saved = self._category_route_modes.get(key)
+        mode = saved[0] if saved and now - saved[1] < self.CATALOG_CACHE_SECONDS else None
+        if mode == 'legacy' and page != 1:
+            return self._get_json(legacy)
+        if mode == 'legacy' and page == 1:
+            return self._get_json(legacy)
+        path = '/api/videos/category/' + route + '?' + urlencode({
+            'page': page, 'size': size})
+        data = self._get_json(path)
+        if isinstance(data, dict) and isinstance(data.get('items', data.get('list')), list):
+            with self._lock:
+                self._category_route_modes[key] = ('route', now)
+            return data
+        if page != 1 or mode == 'route':
+            return {}
+        fallback = self._get_json(legacy)
+        if isinstance(fallback, dict) and isinstance(fallback.get('items', fallback.get('list')), list):
+            with self._lock:
+                self._category_route_modes[key] = ('legacy', now)
+        return fallback
+
     def _catalog_matches(self, item, tid, sort, tag, status):
         if not self._match_category(item, tid):
             return False
@@ -788,8 +823,7 @@ class Spider(BaseSpider):
                 width = min(self.CATALOG_WORKERS, max(1, last - first + 1)) if last else 1
                 pages = list(range(first, first + width))
                 def load(number):
-                    return self._get_json(self._videos_query_path(
-                        tid, number, sort, size=self.CATALOG_SCAN_SIZE))
+                    return self._catalog_page(tid, number, sort, size=self.CATALOG_SCAN_SIZE)
                 if width == 1:
                     batch = [load(first)]
                 else:
@@ -847,7 +881,9 @@ class Spider(BaseSpider):
                 'tag': tag, 'status': status, 'page': page,
                 'upstream_pages': state['next'] - 1, 'matches_seen': count,
                 'total_exact': state['done'], 'requests': request_count,
-                'scan_ms': int((time.monotonic() - started) * 1000)}
+                'scan_ms': int((time.monotonic() - started) * 1000),
+                'endpoint': ('category-route' if self._category_route_modes.get(
+                    (tid, sort, self.CATALOG_SCAN_SIZE), ('legacy', 0))[0] == 'route' else 'videos')}
             # Until the source is exhausted, total is a lower bound, but a next
             # display page is advertised only after finding its first match.
             result = {'items': visible, 'pagination': {'page': page,
@@ -948,7 +984,11 @@ class Spider(BaseSpider):
         # Native unfiltered listing: same ordering and pagination as upstream.
         self._catalog_diagnostics = {'category': tid, 'sort': sort_by,
             'tag': tag_by, 'status': status_by, 'page': page, 'native': True}
-        return self._list(self._get_json(self._videos_query_path(tid, page, sort=sort_by)))
+        data = self._catalog_page(tid, page, sort_by)
+        with self._lock:
+            mode = self._category_route_modes.get((tid, sort_by, 20))
+        self._catalog_diagnostics['endpoint'] = ('category-route' if mode and mode[0] == 'route' else 'videos')
+        return self._list(data)
 
     def searchContent(self, key, quick=False, pg='1'):
         if not str(key or '').strip():

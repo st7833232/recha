@@ -17,163 +17,112 @@ jobs:
         run: |
           python -m pip install playwright requests
           python -m playwright install --with-deps chromium
-      - name: Inspect public catalog metadata v2
+      - name: Compare official sort routes with active catalog v3
         shell: bash
         run: |
           python - <<'PY'
           import json, time, re
-          from urllib.parse import urlsplit, urljoin, parse_qs, urlencode
+          from urllib.parse import urlsplit, urlencode
           from playwright.sync_api import sync_playwright
           import requests
 
-          origin = 'https://huangguoai.com'
+          origin='https://huangguoai.com'
+          headers={'Referer':origin+'/', 'User-Agent':'Mozilla/5.0','Accept':'application/json'}
+          session=requests.Session()
           def emit(kind, **data):
-              print('CATALOG_DIAG ' + json.dumps({'kind':kind, **data}, ensure_ascii=True), flush=True)
-
-          def summarize(obj):
-              if not isinstance(obj,dict):
-                  return {}
-              d = obj.get('data',obj)
-              rows = d if isinstance(d,list) else d.get('items',d.get('list',[])) if isinstance(d,dict) else []
-              rows = rows if isinstance(rows,list) else []
-              ids = [str(x.get('id',x.get('video_id'))) for x in rows[:25] if isinstance(x,dict) and str(x.get('id',x.get('video_id'))).isdigit()]
-              p = d.get('pagination',{}) if isinstance(d,dict) else {}
-              return {'status':obj.get('status'),'ids':ids,'count':len(rows),
-                      'pagination':{k:v for k,v in p.items() if k in ('page','pages','size','total') and isinstance(v,(int,float))} if isinstance(p,dict) else {},
-                      'sort_routes':[str(x.get('route')) for x in rows[:20] if isinstance(x,dict) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}',str(x.get('route','')))]}
-
-          def safe_path(path):
-              p=urlsplit(path)
-              if not (p.path.startswith('/api/videos') or p.path.startswith('/api/site/')):
-                  return None
-              if re.search(r'/play|/episode|/comments|/detail|/collect|/like|/account',p.path):
-                  return None
-              q=parse_qs(p.query)
-              allowed=('page','size','cate_id','sort','tab','is_original','category','limit','offset')
-              query=urlencode([(k,v) for k in allowed for v in q.get(k,[]) if re.fullmatch(r'[A-Za-z0-9_-]{1,64}',v)])
-              return p.path + ('?'+query if query else '')
-
-          def probe(path, transport):
-              started=time.monotonic()
+              print('CATALOG_DIAG '+json.dumps({'kind':kind,**data},ensure_ascii=True),flush=True)
+          def payload(obj):
+              if not isinstance(obj,dict): return [],{}
+              d=obj.get('data',obj)
+              if isinstance(d,list): return d,{}
+              if isinstance(d,dict):
+                  rows=d.get('items',d.get('list',[]))
+                  return rows if isinstance(rows,list) else [],d.get('pagination',{})
+              return [],{}
+          def ids(rows):
+              return list(dict.fromkeys(str(x.get('id',x.get('video_id'))) for x in rows if isinstance(x,dict) and str(x.get('id',x.get('video_id'))).isdigit()))
+          def compare(a,b):
+              n=min(len(a),len(b),20)
+              prefix=0
+              for x,y in zip(a[:n],b[:n]):
+                  if x!=y: break
+                  prefix+=1
+              return {'compared':n,'prefix_match':prefix,'position_matches':sum(x==y for x,y in zip(a[:n],b[:n])),'overlap':len(set(a[:n])&set(b[:n]))}
+          def probe(path,expected=None):
+              start=time.monotonic()
               try:
-                  headers={'Referer':origin+'/', 'User-Agent':'Mozilla/5.0','Accept':'application/json'}
-                  if transport=='direct':
-                      r=requests.get(origin+path,headers=headers,timeout=12)
-                  else:
-                      r=requests.post(origin+'/api/edge/request',json={'method':'GET','path':path,'body':'','content_type':''},headers=headers,timeout=12)
-                  try: data=summarize(r.json())
-                  except ValueError: data={}
-                  emit('api',transport=transport,path=path,http=r.status_code,elapsed_ms=int((time.monotonic()-started)*1000),**data)
+                  r=session.get(origin+path,headers=headers,timeout=12)
+                  rows,p=payload(r.json())
+                  order=ids(rows)
+                  info={'path':path,'http':r.status_code,'elapsed_ms':int((time.monotonic()-start)*1000),'count':len(rows),'ids':order[:40],'pagination':p if isinstance(p,dict) else {}}
+                  if expected is not None: info['comparison']=compare(order,expected)
+                  emit('api',**info)
+                  return order
               except Exception as e:
-                  emit('api_error',transport=transport,path=path,error=type(e).__name__)
-
-          paths=['/api/site/sorts/video','/api/site/categories/video','/api/videos?cate_id=24&page=1&size=20','/api/videos?cate_id=24&sort=hot_window&page=1&size=20','/api/videos?cate_id=24&sort=hot_window&is_original=1&page=1&size=20','/api/videos/category/ai-duanju?page=1&size=20']
-          for p in paths:
-              probe(p,'direct')
-
-          # Only inspect public page structure and metadata. No account, media,
-          # image, access-control bypass, or complete response dumps.
-          scripts=set()
+                  emit('api_error',path=path,error=type(e).__name__)
+                  return []
+          refs={}
           with sync_playwright() as pw:
               browser=pw.chromium.launch(headless=True)
-              context=browser.new_context()
-              page=context.new_page()
+              ctx=browser.new_context()
+              page=ctx.new_page()
               page.route('**/*',lambda r:r.abort() if r.request.resource_type in ('image','media','font') else r.continue_())
-              selection='initial'
-              def capture(response):
-                  req=response.request
-                  u=urlsplit(req.url)
-                  if u.hostname!='huangguoai.com':
-                      return
-                  if req.resource_type=='script':
-                      scripts.add(u.path)
-                  if req.resource_type not in ('xhr','fetch'):
-                      return
-                  path=req.url
-                  if u.path=='/api/edge/request':
-                      try:
-                          body=req.post_data_json
-                          if not isinstance(body,dict) or body.get('method')!='GET':
-                              return
-                          path=body.get('path','')
-                      except Exception:
-                          return
-                  path=safe_path(path)
-                  if path:
-                      try: emit('browser_api',selection=selection,path=path,http=response.status,**summarize(response.json()))
-                      except Exception: emit('browser_api',selection=selection,path=path,http=response.status)
-              page.on('response',capture)
+              for cate,channel in [('24','ai-duanju'),('25','ai-manju')]:
+                  try:
+                      res=page.goto(origin+'/'+channel+'/',wait_until='domcontentloaded',timeout=30000)
+                      page.wait_for_timeout(1500)
+                      tabs=page.locator('.hg-channel-tabs__item')
+                      emit('tabs',category=cate,http=res.status if res else None,controls=tabs.evaluate_all("""els=>els.map(e=>({text:e.textContent.trim(),attrs:Object.fromEntries([...e.attributes].filter(a=>a.name.startsWith('data-')||a.name==='class').map(a=>[a.name,a.value]))}))"""))
+                      for i in range(min(tabs.count(),6)):
+                          tab=tabs.nth(i)
+                          label=tab.inner_text().strip()
+                          kind='latest' if re.search(r'最新|最近|更新',label) else 'hot' if re.search(r'最热|最熱|热播|熱播',label) else 'original' if re.search(r'原创|原創',label) else None
+                          if not kind: continue
+                          try:
+                              tab.click(timeout=5000)
+                              page.wait_for_timeout(1500)
+                              order=page.locator('.hg-card-grid.is-active a[href*="/video/"]').evaluate_all(r"""els=>[...new Set(els.map(a=>(a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1]).filter(Boolean))]""")
+                              refs[(cate,kind)]=order
+                              emit('reference',category=cate,selection=kind,count=len(order),ids=order[:40],grid=page.locator('.hg-card-grid.is-active').evaluate_all("""els=>els.map(e=>Object.fromEntries([...e.attributes].filter(a=>a.name.startsWith('data-')||a.name==='class').map(a=>[a.name,a.value])))"""))
+                          except Exception as e: emit('tab_error',category=cate,selection=kind,error=type(e).__name__)
+                  except Exception as e: emit('browser_error',category=cate,error=type(e).__name__)
+              browser.close()
 
-              def snapshot():
-                  return page.evaluate(r"""() => {
-                    const id = a => (a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1];
-                    const groups = [];
-                    const seen = new Set();
-                    for(const a of document.querySelectorAll('a[href*="/video/"]')){
-                      let p=a.parentElement;
-                      for(let depth=0;p && depth<6;depth++,p=p.parentElement){
-                        if(seen.has(p))continue;seen.add(p);
-                        const ids=[...new Set([...p.querySelectorAll('a[href*="/video/"]')].map(id).filter(Boolean))];
-                        if(ids.length>=4 && ids.length<=150){
-                          const head=p.querySelector('h1,h2,h3,h4');
-                          const heading=head?.textContent?.trim()||'';
-                          const kind=/最近|最新|更新/.test(heading)?'latest':/最热|最熱|热播|熱播/.test(heading)?'hot':/原创|原創/.test(heading)?'original':/推荐|推薦/.test(heading)?'recommendation':'unknown';
-                          groups.push({tag:p.tagName,element_id:p.id||'',classes:[...p.classList].slice(0,5),heading_kind:kind,count:ids.length,ids:ids.slice(0,25)});
-                        }
-                      }
-                    }
-                    const nav=[...document.querySelectorAll('a[href],button,[role=tab]')].map(e=>{
-                      const s=(e.textContent||'').trim();
-                      const k=/^(最近更新|最新更新|最近上新|最新上架)$/.test(s)?'latest':/^(当前最热|當前最熱|当前热播|當前熱播|最热|最熱)$/.test(s)?'hot':/^(黄果原创|黃果原創|小蓝原创|小藍原創|独家原创|獨家原創)$/.test(s)?'original':null;
-                      return k?{kind:k,href:e.getAttribute('href'),role:e.getAttribute('role'),tag:e.tagName,active:e.getAttribute('aria-selected')||e.className}:null
-                    }).filter(Boolean);
-                    return {groups:groups.sort((a,b)=>b.count-a.count).slice(0,12),nav:nav.slice(0,20),
-                     scripts:[...document.scripts].map(s=>s.getAttribute('src')).filter(Boolean).slice(0,25)}
-                  }""")
+          candidates=[]
+          for cate,channel in [('24','ai-duanju'),('25','ai-manju')]:
+              for kind,route in [('latest','new'),('hot','popular'),('original','xiaolan')]:
+                  expected=refs.get((cate,kind),[])
+                  # Test the documented public list endpoints and the published sort identifiers.
+                  for endpoint,base in [('/api/videos',{'cate_id':cate}),('/api/videos/category/'+channel,{})]:
+                      for param in ['sort','tab']:
+                          q={**base,'page':1,'size':20,param:route}
+                          path=endpoint+'?'+urlencode(q)
+                          order=probe(path,expected if expected else None)
+                          c=compare(order,expected)
+                          if expected and c['compared']>=15 and c['prefix_match']==c['compared']:
+                              candidates.append((cate,kind,endpoint,base,param,route))
+                  if cate=='24':
+                      q={'cate_id':cate,'page':1,'size':20}
+                      if kind=='hot': q['sort']='hot_window'
+                      if kind=='original': q.update(sort='hot_window',is_original=1)
+                      probe('/api/videos?'+urlencode(q),expected if expected else None)
+          for cate,kind,endpoint,base,param,route in candidates:
+              q={**base,'page':2,'size':20,param:route}
+              path=endpoint+'?'+urlencode(q)
+              second=probe(path,refs[(cate,kind)][20:])
+              emit('candidate_page2',category=cate,selection=kind,path=path,comparison=compare(second,refs[(cate,kind)][20:]))
+          emit('candidate_summary',candidates=[{'category':c,'selection':k,'endpoint':e,'parameter':p,'route':r} for c,k,e,b,p,r in candidates])
+          # Read only the public front-end catalog code, report small code contexts.
+          for path in ['/static/web/js/edge-cache-runtime.js','/static/web/js/main.js','/site-channel.js']:
               try:
-                  response=page.goto(origin+'/ai-duanju/',wait_until='domcontentloaded',timeout=30000)
-                  page.wait_for_timeout(2500)
-                  state=snapshot()
-                  emit('dom',selection=selection,http=response.status if response else None,groups=state['groups'],nav=state['nav'])
-                  for src in state['scripts']:
-                      p=urlsplit(urljoin(origin+'/',src))
-                      if p.hostname=='huangguoai.com': scripts.add(p.path)
-                  labels={'latest':r'^(最近更新|最新更新|最近上新|最新上架)$',
-                          'hot':r'^(当前最热|當前最熱|当前热播|當前熱播|最热|最熱)$',
-                          'original':r'^(黄果原创|黃果原創|小蓝原创|小藍原創|独家原创|獨家原創)$'}
-                  for selection,pattern in labels.items():
-                      try:
-                          locator=page.get_by_text(re.compile(pattern)).first
-                          if locator.count()==0:
-                              emit('missing_control',selection=selection)
-                              continue
-                          locator.click(timeout=5000)
-                          page.wait_for_timeout(2000)
-                          state=snapshot()
-                          emit('dom',selection=selection,path=urlsplit(page.url).path,groups=state['groups'],nav=state['nav'])
-                          for src in state['scripts']:
-                              p=urlsplit(urljoin(origin+'/',src))
-                              if p.hostname=='huangguoai.com': scripts.add(p.path)
-                          page.evaluate('window.scrollTo(0, document.body.scrollHeight)')
-                          page.wait_for_timeout(1500)
-                          emit('after_scroll',selection=selection,groups=snapshot()['groups'])
-                      except Exception as e:
-                          emit('control_error',selection=selection,error=type(e).__name__)
-              except Exception as e:
-                  emit('browser_error',error=type(e).__name__)
-              finally:
-                  browser.close()
-
-          emit('script_inventory',paths=sorted(scripts)[:40])
-          markers=('hot_window','is_original','cate_id','/api/videos','/api/site/sorts/video','updated_at','publish_time','created_at','sortRoute')
-          for path in sorted(scripts)[:15]:
-              if not path.startswith('/') or not path.endswith('.js'):
-                  continue
-              try:
-                  r=requests.get(origin+path,timeout=10)
-                  hits={m:r.text.count(m) for m in markers if m in r.text} if r.status_code==200 else {}
-                  endpoints=sorted(set(re.findall(r'/api/(?:videos(?:/category)?|site/sorts/video)(?![A-Za-z0-9_])',r.text))) if hits else []
-                  emit('script',path=path,http=r.status_code,bytes=len(r.content),markers=hits,endpoints=endpoints)
-              except Exception as e:
-                  emit('script_error',path=path,error=type(e).__name__)
+                  r=session.get(origin+path,timeout=12)
+                  if r.status_code!=200:
+                      emit('script',path=path,http=r.status_code);continue
+                  snippets=[]
+                  for term in ['hot_window','is_original','cate_id','/api/videos','hg-channel-tabs','hg-card-grid','sortRoute','popular','xiaolan']:
+                      for match in list(re.finditer(re.escape(term),r.text))[:2]:
+                          context=r.text[max(0,match.start()-160):match.end()+160]
+                          snippets.append({'marker':term,'context':re.sub(r'\s+',' ',context)})
+                  emit('script',path=path,http=r.status_code,bytes=len(r.content),snippets=snippets)
+              except Exception as e: emit('script_error',path=path,error=type(e).__name__)
           PY

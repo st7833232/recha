@@ -2,7 +2,7 @@
 """黃果短劇 / TVBox + WebHTV compatible Python spider (2026-12).
 
 Aligned with upstream API protocols (cate_id, hot_window, is_original, ranks)
-and supports iOS Base64/file AES-CBC cover decryption.
+and supports iOS Base64/file AES-CBC cover decryption and robust filter parsing.
 """
 import re
 import sys
@@ -168,7 +168,6 @@ class Spider(BaseSpider):
     UA = ('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36')
 
-    # 對應官網真實分類 ID (cate_id) 與官方三大榜單
     CATEGORIES = (
         ('全部作品', 'all'),
         ('AI 成人短劇', '24'),
@@ -183,23 +182,16 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v11-upstream-cate-and-ranks'
+    VERSION = '2026-12-05-v12-fix-extend-filter-parsing'
     FILTER_CACHE_SECONDS = 180
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（官方同步版）'
+        return '黃果短劇（官方同步版 v2）'
 
     def init(self, extend=''):
-        opts = {}
-        if isinstance(extend, dict):
-            opts = extend
-        elif isinstance(extend, str) and extend.strip().startswith('{'):
-            try:
-                opts = json.loads(extend)
-            except (ValueError, TypeError):
-                pass
-        mode = str(opts.get('proxy_mode', 'auto')).lower() if isinstance(opts, dict) else 'auto'
+        opts = self._parse_extend(extend)
+        mode = str(opts.get('proxy_mode', 'auto')).lower()
         if mode not in ('auto', 'android', 'self'):
             mode = 'auto'
         if mode == 'auto':
@@ -210,13 +202,13 @@ class Spider(BaseSpider):
                     else 'self')
         self._proxy_mode = mode
 
-        cmode = str(opts.get('cover_mode', 'auto')).lower() if isinstance(opts, dict) else 'auto'
+        cmode = str(opts.get('cover_mode', 'auto')).lower()
         if cmode not in ('auto', 'base64', 'file', 'proxy', 'direct'):
             cmode = 'auto'
         if cmode == 'auto':
             cmode = 'proxy' if mode == 'android' else 'base64'
         self._cover_mode = cmode
-        self._debug_cover = bool(opts.get('debug_cover', False)) if isinstance(opts, dict) else False
+        self._debug_cover = bool(opts.get('debug_cover', False))
 
         self._last_error = ''
         self._cdn_headers = {}
@@ -233,6 +225,33 @@ class Spider(BaseSpider):
         self._cover_diagnostics = Counter()
         self._tag_cache = {}
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
+
+    @staticmethod
+    def _parse_extend(extend):
+        """兼容 dict、JSON 字串與 Base64 編碼 JSON 的篩選/設定參數"""
+        if not extend:
+            return {}
+        if isinstance(extend, dict):
+            return extend
+        if isinstance(extend, str):
+            s = extend.strip()
+            if not s:
+                return {}
+            if s.startswith('{'):
+                try:
+                    obj = json.loads(s)
+                    return obj if isinstance(obj, dict) else {}
+                except (ValueError, TypeError):
+                    return {}
+            try:
+                padded = s + '=' * (-len(s) % 4)
+                decoded = base64.b64decode(padded).decode('utf-8', errors='ignore').strip()
+                if decoded.startswith('{'):
+                    obj = json.loads(decoded)
+                    return obj if isinstance(obj, dict) else {}
+            except Exception:
+                pass
+        return {}
 
     def _ready(self):
         if not hasattr(self, 'session'):
@@ -605,7 +624,6 @@ class Spider(BaseSpider):
         ]
         filters = {}
         for _, slug in self.CATEGORIES:
-            # 榜單分類直接顯示官網榜單順序，不套用一般排序
             if slug.startswith('rank:'):
                 filters[slug] = []
                 continue
@@ -693,8 +711,19 @@ class Spider(BaseSpider):
         return None
 
     @staticmethod
-    def _videos_query_path(tid, page, sort='latest', tag=''):
-        """依官網真實協定組裝 /api/videos 查詢參數（cate_id / hot_window / is_original）"""
+    def _match_category(item, tid):
+        if tid == 'all':
+            return True
+        cid = item.get('cate_id')
+        if cid is None and isinstance(item.get('category'), dict):
+            cid = item['category'].get('id')
+        if cid is not None and str(cid) == str(tid):
+            return True
+        # 若搜尋結果未帶 cate_id，預設放行避免誤殺
+        return cid is None
+
+    @staticmethod
+    def _videos_query_path(tid, page, sort='latest'):
         q = {'page': page, 'size': 20}
         if tid != 'all':
             q['cate_id'] = tid
@@ -703,8 +732,6 @@ class Spider(BaseSpider):
         elif sort == 'original':
             q['sort'] = 'hot_window'
             q['is_original'] = 1
-        if tag and tag != 'all':
-            q['tag'] = tag
         return '/api/videos?' + urlencode(q)
 
     def _cover_event(self, name):
@@ -727,7 +754,6 @@ class Spider(BaseSpider):
         return proxy or ''
 
     def _video_item(self, item):
-        # 兼容一般列表 (id) 與官網榜單條目 (video_id + rank + metrics)
         raw_id = item.get('id') if item.get('id') is not None else item.get('video_id')
         n = int(item.get('episode_count') or 0)
         badges = []
@@ -776,54 +802,71 @@ class Spider(BaseSpider):
         except (ValueError, TypeError):
             page = 1
 
-        # 官方三大榜單端點：/api/ranks/hot, /api/ranks/recommend, /api/ranks/potential
         if tid.startswith('rank:'):
             rank_type = tid.split(':', 1)[1]
             if page > 1:
                 return self._list({'items': [], 'pagination': {'page': page, 'pages': 1, 'size': 20, 'total': 0}})
             return self._list(self._get_json('/api/ranks/' + rank_type))
 
-        ext = extend if isinstance(extend, dict) else {}
+        ext = self._parse_extend(extend)
         sort_by = str(ext.get('sort') or 'latest').strip()
         tag_by = str(ext.get('tag') or 'all').strip()
         status_by = str(ext.get('status') or 'all').strip()
 
-        # 直接使用官網原生參數查詢
-        data = self._get_json(self._videos_query_path(tid, page, sort=sort_by, tag=tag_by))
+        # 若選擇了「題材標籤」，直接使用全站搜尋端點取回完整標籤片單，再依分類與狀態過濾
+        if tag_by not in ('', 'all'):
+            s_data = self._get_json('/api/search?' + urlencode({
+                'q': tag_by, 'page': page, 'size': 30}))
+            raw_items = s_data.get('items') if isinstance(s_data, dict) else []
+            matched = []
+            for item in (raw_items or []):
+                if not isinstance(item, dict):
+                    continue
+                if not self._match_category(item, tid):
+                    continue
+                # 優先比對 tags 陣列，若該作品未標記 tags 則保留搜尋結果
+                tags = self._clean_tags(item)
+                if tags and tag_by not in tags:
+                    continue
+                if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
+                    continue
+                if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
+                    continue
+                matched.append(item)
+
+            if sort_by in ('hot', 'original'):
+                matched.sort(key=lambda x: float(x.get('hot') or 0), reverse=True)
+                if sort_by == 'original':
+                    matched = [x for x in matched if x.get('is_original') in (1, True)] or matched
+
+            p = s_data.get('pagination') if isinstance(s_data, dict) else {}
+            return self._list({
+                'items': matched,
+                'pagination': {
+                    'page': page,
+                    'pages': int((p or {}).get('pages') or page),
+                    'size': 20,
+                    'total': int((p or {}).get('total') or len(matched)),
+                }
+            })
+
+        # 未選題材標籤時，直接走官網原生 cate_id + sort (hot_window / is_original)
+        data = self._get_json(self._videos_query_path(tid, page, sort=sort_by))
         if not isinstance(data, dict):
             return self._list({})
 
-        raw_items = data.get('items') or []
-        # 若上游忽略 tag 或需要過濾 status，在當前頁精準過濾
-        if tag_by not in ('', 'all') or status_by not in ('', 'all'):
+        if status_by not in ('', 'all'):
+            raw_items = data.get('items') or []
             filtered = []
             for item in raw_items:
                 if not isinstance(item, dict):
-                    continue
-                if tag_by not in ('', 'all') and tag_by not in self._clean_tags(item):
                     continue
                 if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
                     continue
                 if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
                     continue
                 filtered.append(item)
-            # 若上游未支援 tag 參數導致本頁全被濾掉，退回全站搜尋並按分類過濾
-            if not filtered and tag_by not in ('', 'all'):
-                s_data = self._get_json('/api/search?' + urlencode({'q': tag_by, 'page': page, 'size': 20}))
-                s_items = s_data.get('items') if isinstance(s_data, dict) else []
-                for item in (s_items or []):
-                    if not isinstance(item, dict):
-                        continue
-                    if tag_by not in self._clean_tags(item):
-                        continue
-                    if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
-                        continue
-                    if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
-                        continue
-                    filtered.append(item)
-                data = dict(s_data) if isinstance(s_data, dict) else {}
-            else:
-                data = dict(data)
+            data = dict(data)
             data['items'] = filtered
 
         return self._list(data)

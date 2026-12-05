@@ -182,7 +182,7 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v16-site-sort-route'
+    VERSION = '2026-12-05-v17-restore-native-sort'
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
@@ -778,13 +778,17 @@ class Spider(BaseSpider):
     def _record_catalog_request(self, tid, sort, page, size, path, data, mode, error=''):
         rows = data.get('items', data.get('list', [])) if isinstance(data, dict) else []
         ids = []
+        timestamps = []
         for item in rows[:10] if isinstance(rows, list) else []:
             if isinstance(item, dict):
                 value = item.get('id', item.get('video_id'))
                 if value is not None:
                     ids.append(str(value))
+                    timestamps.append({'id': str(value), **{k: item[k] for k in
+                        ('created_at', 'updated_at', 'publish_time', 'last_update_time', 'is_original')
+                        if k in item and isinstance(item[k], (str, int, float, bool))}})
         entry = {'category': tid, 'sort': sort, 'page': page, 'size': size,
-                 'path': path, 'mode': mode, 'first_ids': ids,
+                 'path': path, 'mode': mode, 'first_ids': ids, 'first_items': timestamps,
                  'count': len(rows) if isinstance(rows, list) else 0, 'error': error}
         with self._lock:
             key = (tid, sort, size, page)
@@ -800,8 +804,13 @@ class Spider(BaseSpider):
         route = self.CATEGORY_ROUTES.get(tid)
         key = (tid, sort, size)
         legacy = self._videos_query_path(tid, page, sort, size=size)
-        if not route:
+        # Restore the v14 native list contract for hot/original. The live
+        # v16 report shows the site-sort route on the channel endpoint fails
+        # for these modes. Never reuse a channel route for either mode.
+        if not route or sort in ('hot', 'original'):
             data = self._get_json(legacy)
+            with self._lock:
+                self._category_route_modes[key] = ('legacy', time.monotonic(), '')
             return self._record_catalog_request(tid, sort, page, size, legacy, data, 'videos',
                                                 self._last_error if not data else '')
         now = time.monotonic()
@@ -1048,8 +1057,6 @@ class Spider(BaseSpider):
             'tag': tag_by, 'status': status_by, 'page': page, 'native': True}
         data = self._catalog_page(tid, page, sort_by)
         with self._lock:
-            mode = self._category_route_modes.get((tid, sort_by, 20))
-        with self._lock:
             request = dict(self._catalog_requests.get((tid, sort_by, 20, page), {}))
         self._catalog_diagnostics['endpoint'] = request.get('mode', 'unknown')
         self._catalog_diagnostics['request'] = request
@@ -1166,7 +1173,34 @@ class Spider(BaseSpider):
             range_header=str(params.get('range') or ''))
         return [code, content_type, body, headers]
 
+    def _compare_latest_sources(self, tid):
+        # Optional read-only diagnostic. Do not select a winner without
+        # comparing the returned IDs with the site's visible list.
+        self._ready()
+        route = self.CATEGORY_ROUTES.get(tid)
+        if not route:
+            return {'error': 'unsupported category'}
+        paths = [('videos', self._videos_query_path(tid, 1, 'latest')),
+                 ('category-default', '/api/videos/category/' + route + '?page=1&size=20')]
+        sort_route = self._site_sort_routes().get('latest')
+        if sort_route:
+            paths.append(('category-explicit', '/api/videos/category/' + route + '?' +
+                          urlencode({'page': 1, 'size': 20, 'sort': sort_route})))
+        result = []
+        for label, path in paths:
+            started = time.monotonic()
+            data = self._get_json(path)
+            rows = data.get('items', data.get('list', [])) if isinstance(data, dict) else []
+            ids = [str(row.get('id', row.get('video_id'))) for row in rows[:20]
+                   if isinstance(row, dict) and row.get('id', row.get('video_id')) is not None] if isinstance(rows, list) else []
+            result.append({'mode': label, 'path': path, 'ids': ids,
+                           'elapsed_ms': int((time.monotonic() - started) * 1000),
+                           'error': self._last_error if not data else ''})
+        return {'category': tid, 'sort_route': sort_route, 'sources': result}
+
     def action(self, action):
+        if isinstance(action, str) and action.startswith('catalog_compare:'):
+            return self._compare_latest_sources(action.split(':', 1)[1])
         if action == 'diagnostics':
             return {'version': self.VERSION,
                     'proxy_mode': getattr(self, '_proxy_mode', 'uninitialized'),

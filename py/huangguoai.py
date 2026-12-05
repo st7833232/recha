@@ -13,8 +13,7 @@ import threading
 import secrets
 import json
 import time
-from collections import Counter
-from datetime import datetime
+import random
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit, parse_qs
 
@@ -61,8 +60,8 @@ def _make_sboxes():
     return tuple(sb), tuple(inv)
 
 
-_SBOX, _INVSBOX = _make_sboxes()
-_MUL = {k: bytes(_gf_mul(x, k) for x in range(256)) for k in (9, 11, 13, 14)}
+_SBOX = _INVSBOX = _MUL = None
+_AES_INIT_LOCK = threading.Lock()
 
 
 def _expand_key(key):
@@ -78,7 +77,19 @@ def _expand_key(key):
     return [words[i:i + 16] for i in range(0, 176, 16)]
 
 
-_AES_ROUNDS = _expand_key(_IMG_KEY)
+_AES_ROUNDS = None
+
+
+def _prepare_aes():
+    # Avoid expensive pure-Python table initialization during source loading.
+    global _SBOX, _INVSBOX, _MUL, _AES_ROUNDS
+    if _AES_ROUNDS is None:
+        with _AES_INIT_LOCK:
+            if _AES_ROUNDS is None:
+                _SBOX, _INVSBOX = _make_sboxes()
+                _MUL = {k: bytes(_gf_mul(x, k) for x in range(256))
+                        for k in (9, 11, 13, 14)}
+                _AES_ROUNDS = _expand_key(_IMG_KEY)
 
 
 def _inv_shift(s):
@@ -115,6 +126,7 @@ def _aes_decrypt_block(block):
 def _pure_cbc_decrypt(body):
     if len(body) % 16:
         return b''
+    _prepare_aes()
     result = bytearray()
     previous = _IMG_IV
     for off in range(0, len(body), 16):
@@ -177,15 +189,15 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-11-13-v6-tags'
+    VERSION = '2026-12-05-v7-hghub'
     # The site's JSON category endpoint ignores sort/year/finished parameters.
     # Alternative filters operate over a disclosed, bounded recent-content window.
-    FILTER_SCAN_PAGES = 12
+    FILTER_SCAN_PAGES = 4
     FILTER_CACHE_SECONDS = 180
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（雙平台 v4）'
+        return '黃果短劇（雙平台 v7）'
 
     def init(self, extend=''):
         # `proxy_mode`: auto = Android native CatVod proxy, iOS independent loopback.
@@ -210,19 +222,18 @@ class Spider(BaseSpider):
                     else 'self')
         self._proxy_mode = mode
         self._last_error = ''
-        self._cdn_headers = {}
         self.headers = {'User-Agent': self.UA, 'Accept': 'application/json',
                         'Referer': self.SITE + '/'}
         self.session = requests.Session()
-        retry = Retry(total=2, backoff_factor=.4,
-                      status_forcelist=[429, 500, 502, 503, 504],
-                      allowed_methods=frozenset(('GET', 'POST')))
+        retry = Retry(total=1, connect=1, read=0, status=1, backoff_factor=.25,
+                      status_forcelist=[502, 503, 504],
+                      allowed_methods=frozenset(('GET', 'POST')),
+                      respect_retry_after_header=False, raise_on_status=False)
         self.session.mount('https://', HTTPAdapter(max_retries=retry))
         self.session.mount('http://', HTTPAdapter(max_retries=retry))
         self._img_cache = {}
         self._lock = threading.RLock()
         self._filter_cache = {}
-        self._tag_cache = {}
 
     def _ready(self):
         if not hasattr(self, 'session'):
@@ -346,8 +357,6 @@ class Spider(BaseSpider):
                 return 200, _image_kind(cached), cached, {}
         request_url = url
         headers = {'User-Agent': self.UA, 'Accept': '*/*', 'Referer': self.SITE + '/'}
-        if action != 'image':
-            headers.update(getattr(self, '_cdn_headers', {}))
         if range_header and action == 'asset' and re.fullmatch(r'bytes=\d+-\d*', range_header):
             headers['Range'] = range_header
         try:
@@ -413,6 +422,7 @@ class Spider(BaseSpider):
             return False
 
     def _api_call(self, method, path, data=None):
+        """HGhub API.md §0.2: one edge request; no alternate playback endpoints."""
         self._ready()
         if not path.startswith('/api/') or '://' in path or path.startswith('//'):
             return {}
@@ -425,47 +435,34 @@ class Spider(BaseSpider):
         envelope = {'method': method, 'path': path,
                     'body': base64.b64encode(payload).decode('ascii') if payload else '',
                     'content_type': 'application/json' if method == 'POST' else ''}
-        errors = []
-        # Edge gateway is the documented API contract. Direct request is a
-        # compatibility fallback for deployments exposing the actual endpoint.
-        for edge in (True, False):
-            try:
-                headers = dict(self.headers)
-                if not edge and method == 'POST':
-                    headers.update({'Content-Type': 'application/json', 'Origin': self.SITE})
-                if edge:
-                    response = self.session.post(self.SITE + '/api/edge/request',
-                                                 json=envelope, headers=headers, timeout=16)
-                elif method == 'GET':
-                    response = self.session.get(self.SITE + path,
-                                                headers=headers, timeout=16)
-                else:
-                    response = self.session.post(self.SITE + path, data=payload,
-                                                 headers=headers, timeout=16)
-                response.raise_for_status()
-                obj = response.json()
-                if not isinstance(obj, dict):
-                    continue
-                if str(obj.get('status', '1')) == '0':
-                    errors.append(str(obj.get('msg') or 'upstream API status 0'))
-                    continue
-                data_obj = obj.get('data', obj)
-                if isinstance(data_obj, dict) and data_obj:
-                    self._last_error = ''
-                    return data_obj
-                if isinstance(data_obj, list):
-                    self._last_error = ''
-                    return {'items': data_obj}
-            except (requests.RequestException, ValueError, TypeError) as exc:
-                errors.append(type(exc).__name__)
-        self._last_error = '/'.join(errors)[:120] or 'API returned no data'
+        try:
+            response = self.session.post(self.SITE + '/api/edge/request',
+                                         json=envelope, headers=self.headers,
+                                         timeout=(5, 12), allow_redirects=False)
+            if response.status_code in (401, 403):
+                self._last_error = 'HTTP %d: access denied' % response.status_code
+                return {}
+            if response.status_code != 200:
+                self._last_error = 'HTTP %d' % response.status_code
+                return {}
+            obj = response.json()
+            if not isinstance(obj, dict) or str(obj.get('status')) != '1':
+                self._last_error = 'API rejected request'
+                return {}
+            value = obj.get('data')
+            if isinstance(value, dict):
+                self._last_error = ''
+                return value
+            if isinstance(value, list):
+                self._last_error = ''
+                return {'items': value}
+            self._last_error = 'invalid API data'
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            self._last_error = type(exc).__name__
         return {}
 
     def _get_json(self, path):
         return self._api_call('GET', path)
-
-    def _post_json(self, path, data=None):
-        return self._api_call('POST', path, data)
 
     @staticmethod
     def _public_media_url(url):
@@ -486,122 +483,19 @@ class Spider(BaseSpider):
         except (TypeError, ValueError):
             return False
 
-    @staticmethod
-    def _play_url_from(data):
-        if not isinstance(data, dict):
-            return '', {}
-        headers = {}
-        cdn = data.get('cdn')
-        if isinstance(cdn, dict):
-            name, value = cdn.get('authKey'), cdn.get('authValue')
-            if (isinstance(name, str) and isinstance(value, str) and
-                    re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{0,63}', name) and
-                    name.lower() not in ('host', 'cookie', 'authorization',
-                                         'connection', 'transfer-encoding',
-                                         'content-length', 'referer', 'origin')):
-                headers[name] = value
-        candidates = [data.get('video_url'), data.get('url'), data.get('play_url')]
-        streams = data.get('streams')
-        if isinstance(streams, dict):
-            candidates.extend(streams.get(key) for key in ('main', 'avc', 'hevc', 'preview'))
-        if isinstance(data.get('videos'), list):
-            candidates.extend(x.get('url') if isinstance(x, dict) else x
-                              for x in data['videos'])
-        candidates.append(data.get('video_url_hevc'))
-        for candidate in candidates:
-            if isinstance(candidate, str) and candidate.startswith('https://'):
-                return candidate, headers
-        return '', headers
-
-
     def homeContent(self, filter=False):
-        """CatVod/TVBox filters, shared by Android and WebHTV iOS."""
-        year_now = datetime.now().year
-        common = [
-            {'key': 'sort', 'name': '排序', 'value': [
-                {'n': '最新', 'v': 'latest'},
-                {'n': '最熱（近期）', 'v': 'hot'},
-                {'n': '評分最高（近期）', 'v': 'score'}]},
-            {'key': 'year', 'name': '年份', 'value':
-                [{'n': '全部', 'v': 'all'}] +
-                [{'n': str(y), 'v': str(y)}
-                 for y in range(year_now, max(2020, year_now - 6), -1)]},
-            {'key': 'finished', 'name': '是否完結', 'value': [
-                {'n': '全部', 'v': 'all'},
-                {'n': '已完結', 'v': 'yes'},
-                {'n': '連載中', 'v': 'no'}]},
-            {'key': 'original', 'name': '是否原創', 'value': [
-                {'n': '全部', 'v': 'all'},
-                {'n': '黃果原創', 'v': 'yes'},
-                {'n': '非原創', 'v': 'no'}]},
-        ]
-        # The public catalog exposes tags per video, but no server-side tag
-        # predicate. Discover real recent labels once per cache window, with a
-        # documented fallback when the catalog is temporarily unreachable.
-        tag_options = self._tag_filter_options()
+        """Documented channel tabs. No network requests during filter rendering."""
+        tabs = {'key': 'tab', 'name': '分類', 'value': [
+            {'n': '最新更新', 'v': 'latest'},
+            {'n': '當前熱播（近期）', 'v': 'hot'},
+            {'n': '獨家原創（近期）', 'v': 'original'},
+            {'n': '隨機推薦（近期）', 'v': 'random'},
+        ]}
         return {
             'class': [{'type_id': slug, 'type_name': name}
                       for name, slug in self.CATEGORIES],
-            'filters': {
-                slug: common + [{'key': 'tag', 'name': '題材標籤（近期）',
-                                  'value': [{'n': '全部', 'v': 'all'}] +
-                                           [{'n': tag, 'v': tag}
-                                            for tag in tag_options.get(slug, [])]}]
-                for _, slug in self.CATEGORIES
-            },
+            'filters': {slug: [tabs] for _, slug in self.CATEGORIES},
         }
-
-    @staticmethod
-    def _clean_tags(item):
-        raw = item.get('tags') if isinstance(item, dict) else None
-        if not isinstance(raw, (list, tuple)):
-            return []
-        found = []
-        for value in raw:
-            if not isinstance(value, str):
-                continue
-            tag = value.strip()
-            if not tag or len(tag) > 36 or any(ord(ch) < 32 for ch in tag):
-                continue
-            if tag not in found:
-                found.append(tag)
-        return found
-
-    def _tag_filter_options(self):
-        self._ready()
-        now = time.monotonic()
-        with self._lock:
-            saved = self._tag_cache.get('options')
-            if saved and now - saved['at'] < self.FILTER_CACHE_SECONDS:
-                return {k: list(v) for k, v in saved['values'].items()}
-
-        # One page per channel, not a 12-page crawl just to render filter UI.
-        # Labels are observed tags, not an invented or exhaustive tag taxonomy.
-        counts = {}
-        all_tags = Counter()
-        for _, slug in self.CATEGORIES:
-            if slug == 'all':
-                continue
-            data = self._get_json(self._catalog_path(slug, 1))
-            entries = data.get('items') if isinstance(data, dict) else None
-            count = Counter()
-            for item in (entries if isinstance(entries, list) else []):
-                count.update(self._clean_tags(item))
-            counts[slug] = count
-            all_tags.update(count)
-        counts['all'] = all_tags
-
-        # Fallback labels are verified examples from the public API schema,
-        # and keep the control usable even when discovery requests fail.
-        fallback = ['現代', '都市', '大男主', '熟女', '綠帽']
-        options = {}
-        for _, slug in self.CATEGORIES:
-            count = counts.get(slug, Counter())
-            observed = sorted(count, key=lambda tag: (-count[tag], tag))
-            options[slug] = observed[:30] if observed else list(fallback)
-        with self._lock:
-            self._tag_cache['options'] = {'at': time.monotonic(), 'values': options}
-        return options
 
     @staticmethod
     def _flag(value):
@@ -731,74 +625,35 @@ class Spider(BaseSpider):
         if isinstance(filter, dict):
             for key, value in filter.items():
                 selected.setdefault(key, value)
-        sort = str(selected.get('sort') or 'latest').strip().lower()
-        year = str(selected.get('year') or 'all').strip()
-        finished = str(selected.get('finished') or 'all').strip().lower()
-        original = str(selected.get('original') or 'all').strip().lower()
-        tag = str(selected.get('tag') or 'all').strip()
-        if sort not in ('latest', 'hot', 'score'):
-            sort = 'latest'
-        if not (year == 'all' or (len(year) == 4 and year.isdigit())):
-            year = 'all'
-        if finished not in ('all', 'yes', 'no'):
-            finished = 'all'
-        if original not in ('all', 'yes', 'no'):
-            original = 'all'
-        if not tag or len(tag) > 36 or any(ord(ch) < 32 for ch in tag):
-            tag = 'all'
-
-        # Default listing uses upstream pagination: no unnecessary extra requests.
-        if (sort == 'latest' and year == 'all' and
-                finished == 'all' and original == 'all' and tag == 'all'):
+        # The documented JSON API has no tab/sort predicate. Latest uses
+        # upstream pagination. Other tabs are explicit local approximations.
+        tab = str(selected.get('tab') or selected.get('sort') or 'latest').lower()
+        if tab not in ('latest', 'hot', 'original', 'random'):
+            tab = 'latest'
+        if tab == 'latest':
             return self._list(self._get_json(self._catalog_path(tid, page)))
 
-        # The API ignores query-string sort/filter parameters. We really filter
-        # metadata, across a cached window of recent source pages, instead of
-        # sending unsupported parameters that silently return unfiltered data.
         items, scanned, complete = self._recent_catalog(tid)
-        filtered = []
-        for item in items:
-            if year != 'all' and str(item.get('created_at') or '')[:4] != year:
-                continue
-            if finished != 'all':
-                actual = self._flag(item.get('is_finished'))
-                if actual is None or actual != (finished == 'yes'):
-                    continue
-            if original != 'all':
-                actual = self._flag(item.get('is_original'))
-                if actual is None or actual != (original == 'yes'):
-                    continue
-            if tag != 'all' and tag not in self._clean_tags(item):
-                continue
-            filtered.append(item)
-
-        if sort == 'hot':
-            filtered.sort(key=lambda item: (
-                self._metric(item, 'hot'),
-                str(item.get('created_at') or ''),
-                self._metric(item, 'score')), reverse=True)
-        elif sort == 'score':
-            filtered.sort(key=lambda item: (
-                self._metric(item, 'score'),
-                self._metric(item, 'hot'),
-                str(item.get('created_at') or '')), reverse=True)
-        else:
-            filtered.sort(key=lambda item: str(item.get('created_at') or ''),
-                          reverse=True)
+        if tab == 'original':
+            items = [item for item in items if self._flag(item.get('is_original')) is True]
+        elif tab == 'hot':
+            items.sort(key=lambda item: (self._metric(item, 'hot'),
+                                         str(item.get('created_at') or '')), reverse=True)
+        elif tab == 'random':
+            # Stable order across pagination within the cached catalog snapshot.
+            seed = tid + ':' + ','.join(str(item['id']) for item in items)
+            random.Random(seed).shuffle(items)
 
         size = 20
         start = (page - 1) * size
-        result = {
-            'list': [self._video_item(item) for item in filtered[start:start + size]],
+        return {
+            'list': [self._video_item(item) for item in items[start:start + size]],
             'page': page,
-            'pagecount': max(1, (len(filtered) + size - 1) // size),
-            'limit': size,
-            'total': len(filtered),
-            # Diagnostic fields: these counts cover the sampled window only.
+            'pagecount': max(1, (len(items) + size - 1) // size),
+            'limit': size, 'total': len(items),
             'filter_scope': 'all' if complete else 'recent',
             'filter_scanned_pages': scanned,
         }
-        return result
 
     def searchContent(self, key, quick=False, pg='1'):
         if not str(key or '').strip():
@@ -820,10 +675,11 @@ class Spider(BaseSpider):
             if str(x.get('status') or '').lower() in ('locked', 'disabled', 'unavailable'):
                 continue
             eps.append(int(x['ep_num']))
-        if not eps:
+        # Do not synthesize episodes when an explicit list has no available entries.
+        if not isinstance(item.get('episodes'), list):
             eps = list(range(1, min(int(item.get('episode_count') or 0), 500) + 1))
-        if not eps and item.get('video_url'):
-            eps = [1]
+            if not eps and item.get('video_url'):
+                eps = [1]
         one = '#'.join('第%d集$%s:%d' % (ep, vid, ep) for ep in sorted(set(eps)))
         # Direct and proxy are deliberately separate lines for renderer compatibility.
         can_proxy = bool(self._proxy_url('hls', 'https://yd-hls.hzjvlo.cn/test.m3u8'))
@@ -840,37 +696,35 @@ class Spider(BaseSpider):
 
     def playerContent(self, flag, pid, vipFlags=None):
         value = str(pid or '')
+        empty = {'parse': 0, 'jx': 0, 'url': ''}
         if not re.fullmatch(r'[0-9]+:[0-9]+', value):
-            return {'parse': 0, 'jx': 0, 'url': ''}
+            return empty
         vid, ep = value.split(':', 1)
-        # The public player endpoint differs between site generations.
-        # Refetch per play; HLS auth_key expires, so no URL cache.
-        paths = (
-            ('POST', '/api/videos/%s/episodes/%s/playback' % (vid, ep)),
-            ('GET', '/api/videos/%s/play?%s' % (
-                vid, urlencode({'ep': ep, 'page_texts': 0}))),
-            ('POST', '/api/videos/%s/playback' % vid),
-        )
-        url = ''
-        extra = {}
-        for method, path in paths:
-            data = self._post_json(path, {}) if method == 'POST' else self._get_json(path)
-            url, extra = self._play_url_from(data)
-            if url and self._public_media_url(url):
-                break
-            url = ''
-        if not url:
-            return {'parse': 0, 'jx': 0, 'url': ''}
-        self._cdn_headers = extra
-        use_proxy = '代理' in str(flag or '')
-        if use_proxy and self._valid_url(url):
-            proxied = self._proxy_url('hls' if '.m3u8' in urlparse(url).path.lower() else 'asset', url)
+        # HGhub API.md §6.2: obtain the requested episode on demand.
+        data = self._get_json('/api/videos/%s/play?%s' % (
+            vid, urlencode({'ep': ep, 'page_texts': 0})))
+        if not data:
+            return empty
+        if str(data.get('ep_num', '')) != str(int(ep)):
+            self._last_error = 'episode mismatch'
+            return empty
+        if str(data.get('status', '')).lower() in ('locked', 'disabled', 'unavailable'):
+            self._last_error = 'episode unavailable'
+            return empty
+        # Only the documented playback field; never substitute a preview URL
+        # or another episode, and never attempt to bypass an access restriction.
+        url = data.get('video_url')
+        if not isinstance(url, str) or not self._public_media_url(url):
+            self._last_error = 'no authorized playback URL'
+            return empty
+        if '代理' in str(flag or '') and self._valid_url(url):
+            proxied = self._proxy_url('hls' if '.m3u8' in urlparse(url).path.lower()
+                                      else 'asset', url)
             if proxied:
                 return {'parse': 0, 'jx': 0, 'url': proxied,
                         'header': {'User-Agent': self.UA}}
         return {'parse': 0, 'jx': 0, 'url': url,
-                'header': dict({'User-Agent': self.UA, 'Referer': self.SITE + '/'}, **extra)}
-
+                'header': {'User-Agent': self.UA, 'Referer': self.SITE + '/'}}
 
     @classmethod
     def _rewrite_hls(cls, data, origin, proxify):

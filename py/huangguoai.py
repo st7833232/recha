@@ -182,7 +182,7 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v15-category-route'
+    VERSION = '2026-12-05-v16-site-sort-route'
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
@@ -232,6 +232,10 @@ class Spider(BaseSpider):
         self._catalog_cache = {}
         self._catalog_diagnostics = {}
         self._category_route_modes = {}
+        self._site_sort_cache = None
+        self._site_sort_lock = threading.RLock()
+        self._catalog_requests = {}
+        self._catalog_debug = self._flag(opts.get('catalog_debug')) is True
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
     @staticmethod
@@ -739,39 +743,97 @@ class Spider(BaseSpider):
             q['is_original'] = 1
         return '/api/videos?' + urlencode(q)
 
+    def _site_sort_routes(self):
+        # Follow HGhub's ChannelPage: retrieve the site's actual route strings
+        # rather than equating our display labels with upstream query values.
+        self._ready()
+        with self._site_sort_lock:
+            now = time.monotonic()
+            cached = self._site_sort_cache
+            if cached and now - cached['at'] < self.CATALOG_CACHE_SECONDS:
+                return dict(cached['routes'])
+            data = self._get_json('/api/site/sorts/video')
+            rows = data.get('items', data.get('list', [])) if isinstance(data, dict) else []
+            routes = {}
+            for item in rows if isinstance(rows, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                route = str(item.get('route') or '').strip()
+                name = str(item.get('name') or item.get('title') or '').strip()
+                if not route or route == 'watchings' or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', route):
+                    continue
+                label = name + ' ' + route.lower()
+                if any(x in label for x in ('原创', '原創', 'original')):
+                    key = 'original'
+                elif any(x in label for x in ('最热', '最熱', '热播', '熱播', 'hot')):
+                    key = 'hot'
+                elif any(x in label for x in ('最近更新', '最新', 'latest', 'recent')):
+                    key = 'latest'
+                else:
+                    continue
+                routes.setdefault(key, route)
+            self._site_sort_cache = {'at': now, 'routes': routes}
+            return dict(routes)
+
+    def _record_catalog_request(self, tid, sort, page, size, path, data, mode, error=''):
+        rows = data.get('items', data.get('list', [])) if isinstance(data, dict) else []
+        ids = []
+        for item in rows[:10] if isinstance(rows, list) else []:
+            if isinstance(item, dict):
+                value = item.get('id', item.get('video_id'))
+                if value is not None:
+                    ids.append(str(value))
+        entry = {'category': tid, 'sort': sort, 'page': page, 'size': size,
+                 'path': path, 'mode': mode, 'first_ids': ids,
+                 'count': len(rows) if isinstance(rows, list) else 0, 'error': error}
+        with self._lock:
+            key = (tid, sort, size, page)
+            if len(self._catalog_requests) >= 40 and key not in self._catalog_requests:
+                self._catalog_requests.pop(next(iter(self._catalog_requests)))
+            self._catalog_requests[key] = entry
+        if self._catalog_debug:
+            print('HG catalog ' + json.dumps(entry, ensure_ascii=False))
+        return data
+
     def _catalog_page(self, tid, page, sort='latest', size=20):
-        # HGhub documents a distinct channel endpoint. Its sort/tab options
-        # may be ignored, so use it only for the default channel listing.
-        # Keep a single endpoint per catalog scan: switching mid-pagination
-        # would mix incompatible page orders.
         self._ready()
         route = self.CATEGORY_ROUTES.get(tid)
         key = (tid, sort, size)
         legacy = self._videos_query_path(tid, page, sort, size=size)
-        if not route or sort != 'latest':
-            return self._get_json(legacy)
+        if not route:
+            data = self._get_json(legacy)
+            return self._record_catalog_request(tid, sort, page, size, legacy, data, 'videos',
+                                                self._last_error if not data else '')
         now = time.monotonic()
         with self._lock:
             saved = self._category_route_modes.get(key)
-        mode = saved[0] if saved and now - saved[1] < self.CATALOG_CACHE_SECONDS else None
-        if mode == 'legacy' and page != 1:
-            return self._get_json(legacy)
-        if mode == 'legacy' and page == 1:
-            return self._get_json(legacy)
-        path = '/api/videos/category/' + route + '?' + urlencode({
-            'page': page, 'size': size})
+        # Freeze the endpoint AND explicit sort for an active pagination sequence.
+        # Re-evaluate at a fresh first page only after the cache has expired.
+        if saved and (page != 1 or now - saved[1] < self.CATALOG_CACHE_SECONDS):
+            mode, _, sort_route = saved
+        else:
+            sort_route = self._site_sort_routes().get(sort, '')
+            mode = 'route' if sort_route or sort == 'latest' else 'legacy'
+        if mode == 'legacy':
+            data = self._get_json(legacy)
+            with self._lock:
+                self._category_route_modes[key] = ('legacy', now, '')
+            return self._record_catalog_request(tid, sort, page, size, legacy, data, 'videos',
+                                                self._last_error if not data else '')
+        query = {'page': page, 'size': size}
+        if sort_route:
+            query['sort'] = sort_route
+        path = '/api/videos/category/' + route + '?' + urlencode(query)
         data = self._get_json(path)
         if isinstance(data, dict) and isinstance(data.get('items', data.get('list')), list):
             with self._lock:
-                self._category_route_modes[key] = ('route', now)
-            return data
-        if page != 1 or mode == 'route':
-            return {}
-        fallback = self._get_json(legacy)
-        if isinstance(fallback, dict) and isinstance(fallback.get('items', fallback.get('list')), list):
-            with self._lock:
-                self._category_route_modes[key] = ('legacy', now)
-        return fallback
+                self._category_route_modes[key] = ('route', now, sort_route)
+            return self._record_catalog_request(tid, sort, page, size, path, data, 'category-route')
+        # An explicit route must not silently change to a different catalog.
+        # Keep failures observable and allow retry without mixing page orders.
+        error = self._last_error or 'invalid category response'
+        self._record_catalog_request(tid, sort, page, size, path, data, 'category-route', error)
+        return {}
 
     def _catalog_matches(self, item, tid, sort, tag, status):
         if not self._match_category(item, tid):
@@ -987,7 +1049,12 @@ class Spider(BaseSpider):
         data = self._catalog_page(tid, page, sort_by)
         with self._lock:
             mode = self._category_route_modes.get((tid, sort_by, 20))
-        self._catalog_diagnostics['endpoint'] = ('category-route' if mode and mode[0] == 'route' else 'videos')
+        with self._lock:
+            request = dict(self._catalog_requests.get((tid, sort_by, 20, page), {}))
+        self._catalog_diagnostics['endpoint'] = request.get('mode', 'unknown')
+        self._catalog_diagnostics['request'] = request
+        if not data:
+            raise RuntimeError('Catalog request failed: ' + (request.get('error') or 'empty API response'))
         return self._list(data)
 
     def searchContent(self, key, quick=False, pg='1'):
@@ -1107,7 +1174,9 @@ class Spider(BaseSpider):
                     'proxy_alive': bool(getattr(self, '_http_server', None)),
                     'last_api_error': getattr(self, '_last_error', ''),
                     'cover_diagnostics': dict(getattr(self, '_cover_diagnostics', {})),
-                    'catalog_diagnostics': dict(getattr(self, '_catalog_diagnostics', {}))}
+                    'catalog_diagnostics': dict(getattr(self, '_catalog_diagnostics', {})),
+                    'catalog_requests': list(getattr(self, '_catalog_requests', {}).values()),
+                    'site_sort_routes': dict((getattr(self, '_site_sort_cache', None) or {}).get('routes', {}))}
         return {}
 
     def destroy(self):

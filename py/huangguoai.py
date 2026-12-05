@@ -175,13 +175,13 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-12-05-v8-ios-diag-and-file-fallback'
+    VERSION = '2026-12-05-v9-elcvgx-cdn-fix'
     FILTER_SCAN_PAGES = 12
     FILTER_CACHE_SECONDS = 180
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（雙平台 v6）'
+        return '黃果短劇（雙平台 v7）'
 
     def init(self, extend=''):
         opts = {}
@@ -209,7 +209,7 @@ class Spider(BaseSpider):
         if cmode == 'auto':
             cmode = 'proxy' if mode == 'android' else 'base64'
         self._cover_mode = cmode
-        self._debug_cover = bool(opts.get('debug_cover', True)) if isinstance(opts, dict) else True
+        self._debug_cover = bool(opts.get('debug_cover', False)) if isinstance(opts, dict) else False
 
         self._last_error = ''
         self._cdn_headers = {}
@@ -412,7 +412,7 @@ class Spider(BaseSpider):
             host = urlparse(raw_url).hostname or 'no-host'
             new_pic, status = self._convert_single_cover(raw_url)
             item['vod_pic'] = new_pic
-            if getattr(self, '_debug_cover', True):
+            if getattr(self, '_debug_cover', False):
                 rem = item.get('vod_remarks', '')
                 item['vod_remarks'] = f'[{status}|{host}] {rem}'.strip()
 
@@ -477,13 +477,16 @@ class Spider(BaseSpider):
             if p.port not in (None, 443):
                 return False
             if image:
-                return host in ('pic.drleao.cn', 'new.drleao.cn',
-                                'new2.drleao.cn', 'image.drleao.cn',
-                                'pic.eanfog.cn', 'pic.zdmhyg.cn', 'pic.tuafjz.cn',
-                                'pic.qnlycc.cn')
+                return (host in ('pic.elcvgx.com', 'pic.drleao.cn', 'new.drleao.cn',
+                                 'new2.drleao.cn', 'image.drleao.cn',
+                                 'pic.eanfog.cn', 'pic.zdmhyg.cn', 'pic.tuafjz.cn',
+                                 'pic.qnlycc.cn')
+                        or host.endswith('.elcvgx.com')
+                        or host.endswith('.drleao.cn')
+                        or bool(re.fullmatch(r'pic\.[a-z0-9-]+\.(?:cn|com|net|xyz|top)', host)))
             return (host in ('yd-hls.hzjvlo.cn', 'yd-lphu-hls.hzjvlo.cn',
                              'tp3.drleao.cn') or host.endswith('.hzjvlo.cn')
-                    or host.endswith('.drleao.cn'))
+                    or host.endswith('.drleao.cn') or host.endswith('.elcvgx.com'))
         except ValueError:
             return False
 

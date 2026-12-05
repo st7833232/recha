@@ -17,6 +17,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from html.parser import HTMLParser
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit, parse_qs
 
 import requests
@@ -163,6 +164,114 @@ def _decode_image(data):
     return result if _image_kind(result) else b''
 
 
+class _CatalogHTMLParser(HTMLParser):
+    """Extract only cards inside the selected public catalog grid/template."""
+    VOID = frozenset(('area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'))
+
+    def __init__(self, panel, original=False):
+        super().__init__(convert_charrefs=True)
+        self.panel = panel
+        self.original = original
+        self.stack = []
+        self.groups = []
+        self.group = None
+        self.card = None
+        self.totals = {}
+        self.page = None
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        classes = set((a.get('class') or '').split())
+        frame = {'tag': tag, 'group': False, 'card': False, 'episode': False, 'badge': False}
+        if 'hg-channel-page' in classes:
+            self.page = a.get('data-page')
+        if tag == 'div' and 'hg-card-grid' in classes:
+            key = a.get('data-channel-panel')
+            if key and str(a.get('data-panel-total','')).isdigit():
+                self.totals[key] = int(a['data-panel-total'])
+            if self.group is None and ((self.original and 'is-active' in classes) or (not self.original and key == self.panel)):
+                self.group = {'kind': 'grid', 'key': key, 'rows': []}
+                frame['group'] = True
+        if tag == 'template' and self.group is None and not self.original and a.get('data-panel-cards') == self.panel:
+            self.group = {'kind': 'template', 'key': self.panel, 'rows': []}
+            frame['group'] = True
+        if self.group is not None and self.card is None and 'hg-drama-card' in classes:
+            self.card = {'id': a.get('data-track-item-id') or a.get('data-track-id'),
+                         'title': a.get('data-track-item-name') or a.get('data-track-title') or '',
+                         'cover': '', '_episode': [], '_badge': []}
+            frame['card'] = True
+        if self.card is not None:
+            if tag == 'a' and 'hg-drama-card__cover-link' in classes:
+                m = re.search(r'/video/(\d+)', a.get('href') or '')
+                if m:
+                    self.card['id'] = m.group(1)
+            if tag == 'img' and not self.card['cover']:
+                for key in ('data-src', 'data-original', 'data-lazy-src', 'src'):
+                    value = a.get(key) or ''
+                    if value.startswith(('https://','//')):
+                        self.card['cover'] = 'https:' + value if value.startswith('//') else value
+                        break
+                if not self.card['title']:
+                    self.card['title'] = a.get('alt') or ''
+            frame['episode'] = 'hg-drama-card__episode' in classes
+            frame['badge'] = 'hg-drama-card__badges' in classes
+        if tag not in self.VOID:
+            self.stack.append(frame)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.card is not None:
+            if any(f['episode'] for f in self.stack):
+                self.card['_episode'].append(data)
+            if any(f['badge'] for f in self.stack):
+                self.card['_badge'].append(data)
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack)-1,-1,-1):
+            if self.stack[i]['tag'] != tag:
+                continue
+            frames = self.stack[i:]
+            del self.stack[i:]
+            for frame in reversed(frames):
+                if frame['card'] and self.card is not None:
+                    row = self.card
+                    self.card = None
+                    ep = ''.join(row.pop('_episode'))
+                    badge = ''.join(row.pop('_badge'))
+                    m = re.search(r'(\d+)\s*[集话話]',ep)
+                    if m:
+                        row['episode_count'] = int(m.group(1))
+                    if any(x in badge for x in ('原创','原創')) or self.original:
+                        row['is_original'] = True
+                    if any(x in badge for x in ('完结','完結')):
+                        row['is_finished'] = True
+                    if str(row['id'] or '').isdigit() and self.group is not None:
+                        self.group['rows'].append(row)
+                if frame['group'] and self.group is not None:
+                    self.groups.append(self.group)
+                    self.group = None
+            break
+
+    def result(self):
+        group = next((g for g in self.groups if g['kind']=='grid' and g['rows']), None)
+        if group is None:
+            group = next((g for g in self.groups if g['kind']=='template' and g['rows']), None)
+        if group is None:
+            return [], None
+        rows = []
+        seen = set()
+        for row in group['rows']:
+            key = str(row['id'])
+            if key not in seen:
+                seen.add(key)
+                rows.append(row)
+        return rows, self.totals.get(group['key'])
+
+
 class Spider(BaseSpider):
     SITE = 'https://huangguoai.com'
     UA = ('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
@@ -182,7 +291,7 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v17-restore-native-sort'
+    VERSION = '2026-12-05-v18-catalog-html'
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
@@ -235,6 +344,7 @@ class Spider(BaseSpider):
         self._site_sort_cache = None
         self._site_sort_lock = threading.RLock()
         self._catalog_requests = {}
+        self._html_catalog_modes = {}
         self._catalog_debug = self._flag(opts.get('catalog_debug')) is True
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
@@ -1021,6 +1131,38 @@ class Spider(BaseSpider):
     def homeVideoContent(self):
         return self._list(self._get_json(self._videos_query_path('all', 1)))
 
+    def _website_catalog(self, tid, page, sort):
+        """One app page per official desktop page; never reorder cards locally."""
+        self._ready()
+        if sort == 'original':
+            route = {'all': '/original/', '24': '/original/duanju/', '25': '/original/manju/'}.get(tid)
+        elif tid in ('24','25') and sort in ('latest','hot'):
+            route = '/' + self.CATEGORY_ROUTES[tid] + ('/hot/' if sort == 'hot' else '/')
+        else:
+            route = None
+        if not route:
+            return None
+        path = route + (str(page) + '/' if page > 1 else '')
+        headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                   'Accept': 'text/html,application/xhtml+xml', 'Referer': self.SITE + '/'}
+        response = self.session.get(self.SITE + path, headers=headers, timeout=12)
+        response.raise_for_status()
+        parser = _CatalogHTMLParser(sort, sort == 'original')
+        parser.feed(response.text)
+        rows, total = parser.result()
+        if not rows or total is None or total < len(rows) or any(not x['title'] or not x['cover'] for x in rows):
+            raise ValueError('Incomplete website catalog metadata')
+        if str(parser.page or '') != str(page):
+            raise ValueError('Unexpected website catalog page')
+        size = 39
+        if len(rows) != min(size, total - (page-1)*size):
+            raise ValueError('Unexpected website catalog page size')
+        for row in rows:
+            if tid != 'all':
+                row['cate_id'] = tid
+        data = {'items': rows, 'pagination': {'page': page, 'pages': max(1,(total+size-1)//size), 'size': size, 'total': total}}
+        return self._record_catalog_request(tid,sort,page,20,path,data,'website-html')
+
     def categoryContent(self, tid, pg, filter=False, extend=None):
         tid = str(tid)
         valid_tids = {slug for _, slug in self.CATEGORIES}
@@ -1055,7 +1197,21 @@ class Spider(BaseSpider):
         # Native unfiltered listing: same ordering and pagination as upstream.
         self._catalog_diagnostics = {'category': tid, 'sort': sort_by,
             'tag': tag_by, 'status': status_by, 'page': page, 'native': True}
-        data = self._catalog_page(tid, page, sort_by)
+        key = (tid, sort_by)
+        with self._lock:
+            mode = self._html_catalog_modes.get(key)
+        data = None
+        if page == 1 or mode == 'website':
+            try:
+                data = self._website_catalog(tid, page, sort_by)
+            except (requests.RequestException, ValueError) as exc:
+                if mode == 'website' and page > 1:
+                    raise RuntimeError('Website catalog request failed; retry same page') from exc
+                data = None
+            with self._lock:
+                self._html_catalog_modes[key] = 'website' if data is not None else 'api'
+        if data is None:
+            data = self._catalog_page(tid, page, sort_by)
         with self._lock:
             request = dict(self._catalog_requests.get((tid, sort_by, 20, page), {}))
         self._catalog_diagnostics['endpoint'] = request.get('mode', 'unknown')

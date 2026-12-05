@@ -13,75 +13,68 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Install browser tools
-        run: |
-          python -m pip install playwright requests beautifulsoup4
-          python -m playwright install --with-deps chromium
-      - name: Validate raw catalog pagination and embedded data v6
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: python -m pip install playwright requests
+      - name: Install Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Validate candidate parser and native pagination
         shell: bash
         run: |
+          python -m py_compile py/huangguoai.py
           python - <<'PY'
-          import json,re,time
-          from urllib.parse import urlsplit
-          from bs4 import BeautifulSoup
+          import importlib.util,sys,types,json
           from playwright.sync_api import sync_playwright
-          import requests
-          origin='https://huangguoai.com'
-          s=requests.Session()
-          s.headers.update({'User-Agent':'Mozilla/5.0','Accept':'text/html,application/xhtml+xml'})
-          def emit(kind,**data):
-              print('CATALOG_DIAG '+json.dumps({'kind':kind,**data},ensure_ascii=True),flush=True)
-          def ids(node):
-              if node is None:return []
-              return list(dict.fromkeys(m.group(1) for a in node.select('a[href*="/video/"]') for m in [re.search(r'/video/(\d+)',a.get('href',''))] if m))
-          def raw(path,selection):
-              start=time.monotonic()
-              r=s.get(origin+path,timeout=15)
-              soup=BeautifulSoup(r.text,'html.parser')
-              panel=soup.select_one('.hg-card-grid[data-channel-panel="'+selection+'"]') if selection!='original' else soup.select_one('.hg-card-grid.is-active')
-              order=ids(panel)
-              candidates=[]
-              for e in soup.find_all(['template','script']):
-                  if e.name=='script' and e.get('src'):continue
-                  value=e.decode_contents()
-                  normalized=value.replace(r'\/','/').replace(r'\u002F','/').replace(r'\u002f','/')
-                  seq=list(dict.fromkeys(re.findall(r'/video/(\d+)',normalized)))
-                  if not seq:continue
-                  candidates.append({'tag':e.name,'id':e.get('id'),'type':e.get('type'),'data_keys':[k for k in e.attrs if k.startswith('data-')],'count':len(seq),'ids':seq[:45]})
-              emit('raw',path=path,selection=selection,http=r.status_code,elapsed_ms=int((time.monotonic()-start)*1000),ids=order[:45],count=len(order),panel=panel.get('data-channel-panel') if panel else None,active=panel is not None and 'is-active' in panel.get('class',[]),embedded=candidates[:12])
-              return order,candidates
-          paths=[]
-          for channel in ('ai-duanju','ai-manju'):
-              for p in (1,2,3):
-                  paths.append(('/'+channel+'/'+(str(p)+'/' if p>1 else ''),'latest',channel,p))
-                  paths.append(('/'+channel+'/hot/'+(str(p)+'/' if p>1 else ''),'hot',channel,p))
-          for channel,route in [('all','/original/'),('ai-duanju','/original/duanju/'),('ai-manju','/original/manju/')]:
+          base=types.ModuleType('base')
+          stub=types.ModuleType('base.spider')
+          stub.Spider=type('BaseSpider',(),{})
+          sys.modules['base']=base
+          sys.modules['base.spider']=stub
+          spec=importlib.util.spec_from_file_location('catalog_candidate','py/huangguoai.py')
+          mod=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(mod)
+          spider=mod.Spider()
+          spider.init({'cover_mode':'direct'})
+          spider._batch_convert_pics=lambda items: None
+          def emit(**data):
+              print('CATALOG_DIAG '+json.dumps(data,ensure_ascii=True),flush=True)
+          tests=[]
+          for tid,route in [('24','ai-duanju'),('25','ai-manju')]:
+              for sort in ('latest','hot'):
+                  for p in (1,2,3):
+                      tests.append((tid,sort,p,'/'+route+'/'+('hot/' if sort=='hot' else '')+(str(p)+'/' if p>1 else '')))
+          for tid,route in [('all','/original/'),('24','/original/duanju/'),('25','/original/manju/')]:
               for p in (1,2):
-                  paths.append((route+(str(p)+'/' if p>1 else ''),'original',channel,p))
-          results={}
+                  tests.append((tid,'original',p,route+(str(p)+'/' if p>1 else '')))
+          failures=[]
+          seen={}
           with sync_playwright() as pw:
               browser=pw.chromium.launch(headless=True)
               page=browser.new_page()
               page.route('**/*',lambda r:r.abort() if r.request.resource_type in ('image','media','font') else r.continue_())
-              for path,selection,channel,p in paths:
+              for tid,sort,p,path in tests:
                   try:
-                      order,candidates=raw(path,selection)
-                      r=page.goto(origin+path,wait_until='domcontentloaded',timeout=30000)
-                      page.wait_for_timeout(600)
-                      if selection!='original':
-                          tab=page.locator('.hg-channel-tabs__item[data-tab="'+selection+'"]')
-                          if tab.count():
-                              tab.first.click(timeout=3500)
-                              page.wait_for_timeout(400)
+                      result=spider._website_catalog(tid,p,sort)
+                      rows=result['items']
+                      ids=[str(r['id']) for r in rows]
+                      result2=spider.categoryContent(tid,p,extend={'sort':sort})
+                      assert [x['vod_id'] for x in result2['list']]==ids,'categoryContent differs'
+                      response=page.goto(spider.SITE+path,wait_until='domcontentloaded',timeout=30000)
+                      page.wait_for_timeout(500)
+                      if sort!='original' and page.locator('.hg-card-grid.is-active').first.get_attribute('data-channel-panel')!=sort:
+                          page.locator('.hg-channel-tabs__item[data-tab="'+sort+'"]').first.click(timeout=5000)
+                          page.wait_for_timeout(500)
                       expected=page.locator('.hg-card-grid.is-active a[href*="/video/"]').evaluate_all(r"""els=>[...new Set(els.map(a=>(a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1]).filter(Boolean))]""")
-                      exact=bool(expected) and order==expected
-                      matches=[{'tag':e['tag'],'id':e['id'],'type':e['type'],'count':e['count']} for e in candidates if e['count']==len(expected) and e['ids']==expected[:45]]
-                      emit('compare',path=path,selection=selection,channel=channel,page=p,http=r.status if r else None,expected_count=len(expected),expected_ids=expected[:45],raw_exact=exact,embedded_exact=matches)
-                      results[(channel,selection,p)]=expected
-                  except Exception as e:emit('error',path=path,error=type(e).__name__)
+                      same=ids==expected
+                      prior=seen.get((tid,sort,p-1),[])
+                      overlap=len(set(prior)&set(ids))
+                      seen[(tid,sort,p)]=ids
+                      emit(kind='candidate',tid=tid,sort=sort,page=p,http=response.status if response else None,count=len(ids),expected_count=len(expected),same=same,overlap_previous=overlap,cover_count=sum(bool(r.get('cover')) for r in rows),title_count=sum(bool(r.get('title')) for r in rows),episode_count=sum(bool(r.get('episode_count')) for r in rows),pagination=result['pagination'])
+                      if not same or overlap or not ids: failures.append((tid,sort,p,'order_or_overlap'))
+                  except Exception as e:
+                      emit(kind='candidate_error',tid=tid,sort=sort,page=p,error=type(e).__name__,message=str(e)[:120])
+                      failures.append((tid,sort,p,type(e).__name__))
               browser.close()
-          for (channel,selection,p),order in results.items():
-              if p<=1:continue
-              prev=results.get((channel,selection,p-1),[])
-              emit('pagination',channel=channel,selection=selection,page=p,count=len(order),previous_count=len(prev),overlap=len(set(order)&set(prev)),identical=order==prev)
+          emit(kind='summary',tests=len(tests),failures=failures,passed=len(tests)-len(failures))
+          if failures: raise SystemExit(1)
           PY

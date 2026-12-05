@@ -17,7 +17,7 @@ jobs:
         run: |
           python -m pip install playwright requests
           python -m playwright install --with-deps chromium
-      - name: Compare official sort routes with active catalog v3
+      - name: Validate supported sort values against active catalog v4
         shell: bash
         run: |
           python - <<'PY'
@@ -62,10 +62,12 @@ jobs:
                   emit('api_error',path=path,error=type(e).__name__)
                   return []
           refs={}
+          script_paths=set()
           with sync_playwright() as pw:
               browser=pw.chromium.launch(headless=True)
               ctx=browser.new_context()
               page=ctx.new_page()
+              page.on('response',lambda r: script_paths.add(urlsplit(r.url).path) if r.request.resource_type=='script' and urlsplit(r.url).hostname=='huangguoai.com' else None)
               page.route('**/*',lambda r:r.abort() if r.request.resource_type in ('image','media','font') else r.continue_())
               for cate,channel in [('24','ai-duanju'),('25','ai-manju')]:
                   try:
@@ -86,40 +88,63 @@ jobs:
                               emit('reference',category=cate,selection=kind,count=len(order),ids=order[:40],grid=page.locator('.hg-card-grid.is-active').evaluate_all("""els=>els.map(e=>Object.fromEntries([...e.attributes].filter(a=>a.name.startsWith('data-')||a.name==='class').map(a=>[a.name,a.value])))"""))
                           except Exception as e: emit('tab_error',category=cate,selection=kind,error=type(e).__name__)
                   except Exception as e: emit('browser_error',category=cate,error=type(e).__name__)
+              try:
+                  res=page.goto(origin+'/original/',wait_until='domcontentloaded',timeout=30000)
+                  page.wait_for_timeout(1500)
+                  for tab in page.locator('.hg-channel-tabs__item').all():
+                      k=tab.get_attribute('data-tab')
+                      if k not in ('latest','hot'): continue
+                      tab.click(timeout=5000)
+                      page.wait_for_timeout(1000)
+                      order=page.locator('.hg-card-grid.is-active a[href*="/video/"]').evaluate_all(r"""els=>[...new Set(els.map(a=>(a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1]).filter(Boolean))]""")
+                      refs[('all','original_'+k)]=order
+                      emit('reference',category='all',selection='original_'+k,count=len(order),ids=order[:40],grid=page.locator('.hg-card-grid.is-active').evaluate_all("""els=>els.map(e=>Object.fromEntries([...e.attributes].filter(a=>a.name.startsWith('data-')||a.name==='class').map(a=>[a.name,a.value])))"""))
+              except Exception as e: emit('original_error',error=type(e).__name__)
               browser.close()
 
           candidates=[]
+          # Test only sort values explicitly accepted by the public frontend.
+          tests=[('latest','latest',False),('latest','new',False),
+                 ('hot','hot',False),('hot','hot_window',False),('hot','collect',False)]
           for cate,channel in [('24','ai-duanju'),('25','ai-manju')]:
-              for kind,route in [('latest','new'),('hot','popular'),('original','xiaolan')]:
+              for kind,route,original in tests:
                   expected=refs.get((cate,kind),[])
-                  # Test the documented public list endpoints and the published sort identifiers.
                   for endpoint,base in [('/api/videos',{'cate_id':cate}),('/api/videos/category/'+channel,{})]:
-                      for param in ['sort','tab']:
-                          q={**base,'page':1,'size':20,param:route}
-                          path=endpoint+'?'+urlencode(q)
-                          order=probe(path,expected if expected else None)
-                          c=compare(order,expected)
-                          if expected and c['compared']>=15 and c['prefix_match']==c['compared']:
-                              candidates.append((cate,kind,endpoint,base,param,route))
-                  if cate=='24':
-                      q={'cate_id':cate,'page':1,'size':20}
-                      if kind=='hot': q['sort']='hot_window'
-                      if kind=='original': q.update(sort='hot_window',is_original=1)
-                      probe('/api/videos?'+urlencode(q),expected if expected else None)
-          for cate,kind,endpoint,base,param,route in candidates:
-              q={**base,'page':2,'size':20,param:route}
-              path=endpoint+'?'+urlencode(q)
-              second=probe(path,refs[(cate,kind)][20:])
-              emit('candidate_page2',category=cate,selection=kind,path=path,comparison=compare(second,refs[(cate,kind)][20:]))
-          emit('candidate_summary',candidates=[{'category':c,'selection':k,'endpoint':e,'parameter':p,'route':r} for c,k,e,b,p,r in candidates])
+                      q={**base,'page':1,'size':20,'sort':route}
+                      path=endpoint+'?'+urlencode(q)
+                      order=probe(path,expected if expected else None)
+                      c=compare(order,expected)
+                      if len(expected)>=20 and c['compared']==20 and c['prefix_match']==20:
+                          candidates.append((cate,kind,endpoint,q))
+          for kind,route in [('original_latest','latest'),('original_latest','new'),('original_hot','hot'),('original_hot','hot_window'),('original_hot','collect')]:
+              expected=refs.get(('all',kind),[])
+              q={'page':1,'size':20,'sort':route,'is_original':1}
+              endpoint='/api/videos'
+              order=probe(endpoint+'?'+urlencode(q),expected if expected else None)
+              c=compare(order,expected)
+              if len(expected)>=20 and c['compared']==20 and c['prefix_match']==20:
+                  candidates.append(('all',kind,endpoint,q))
+          verified=[]
+          for cate,kind,endpoint,q in candidates:
+              expected=refs[(cate,kind)][20:]
+              path=endpoint+'?'+urlencode({**q,'page':2})
+              second=probe(path,expected)
+              c=compare(second,expected)
+              emit('candidate_page2',category=cate,selection=kind,path=path,comparison=c)
+              if len(expected)>=15 and c['compared']>=15 and c['prefix_match']==c['compared']:
+                  verified.append({'category':cate,'selection':kind,'endpoint':endpoint,'query':q})
+          emit('candidate_summary',first_page=[{'category':c,'selection':k,'endpoint':e,'query':q} for c,k,e,q in candidates],verified=verified)
           # Read only the public front-end catalog code, report small code contexts.
-          for path in ['/static/web/js/edge-cache-runtime.js','/static/web/js/main.js','/site-channel.js']:
+          emit('script_inventory',paths=sorted(script_paths))
+          preferred=['/static/web/js/edge-cache-runtime.js','/static/web/js/main.js','/site-channel.js']
+          preferred += [p for p in sorted(script_paths) if p.endswith('.js') and any(x in p for x in ('channel','catalog','list','pages/','ssp-mount')) and p not in preferred]
+          for path in preferred[:15]:
               try:
                   r=session.get(origin+path,timeout=12)
                   if r.status_code!=200:
                       emit('script',path=path,http=r.status_code);continue
                   snippets=[]
-                  for term in ['hot_window','is_original','cate_id','/api/videos','hg-channel-tabs','hg-card-grid','sortRoute','popular','xiaolan']:
+                  for term in ['hot_window','is_original','cate_id','/api/videos','hg-channel-tabs','hg-card-grid','data-channel-panel','data-panel-total','data-tab','sortRoute']:
                       for match in list(re.finditer(re.escape(term),r.text))[:2]:
                           context=r.text[max(0,match.start()-160):match.end()+160]
                           snippets.append({'marker':term,'context':re.sub(r'\s+',' ',context)})

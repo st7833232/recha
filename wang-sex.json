@@ -103,7 +103,9 @@
 		"key": "黄色仓库动态版",
 		"name": "✨黄色仓库动态版✨",
 		"type": 3,
-		"api": "./py/黄色仓库动态版.py"
+		"api": "./py/黄色仓库动态版.py",
+		"searchable": 1,
+		"quickSearch": 1
 	},	
     {
 		"key": "推特APP",

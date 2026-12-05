@@ -189,7 +189,7 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-12-05-v7-hghub'
+    VERSION = '2026-12-05-v7.1-catalog-compat'
     # The site's JSON category endpoint ignores sort/year/finished parameters.
     # Alternative filters operate over a disclosed, bounded recent-content window.
     FILTER_SCAN_PAGES = 4
@@ -197,7 +197,7 @@ class Spider(BaseSpider):
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（雙平台 v7）'
+        return '黃果短劇（雙平台 v7.1）'
 
     def init(self, extend=''):
         # `proxy_mode`: auto = Android native CatVod proxy, iOS independent loopback.
@@ -222,6 +222,7 @@ class Spider(BaseSpider):
                     else 'self')
         self._proxy_mode = mode
         self._last_error = ''
+        self._last_transport = ''
         self.headers = {'User-Agent': self.UA, 'Accept': 'application/json',
                         'Referer': self.SITE + '/'}
         self.session = requests.Session()
@@ -422,7 +423,7 @@ class Spider(BaseSpider):
             return False
 
     def _api_call(self, method, path, data=None):
-        """HGhub API.md §0.2: one edge request; no alternate playback endpoints."""
+        """Edge first; documented direct GET compatibility for public catalog."""
         self._ready()
         if not path.startswith('/api/') or '://' in path or path.startswith('//'):
             return {}
@@ -435,30 +436,52 @@ class Spider(BaseSpider):
         envelope = {'method': method, 'path': path,
                     'body': base64.b64encode(payload).decode('ascii') if payload else '',
                     'content_type': 'application/json' if method == 'POST' else ''}
-        try:
-            response = self.session.post(self.SITE + '/api/edge/request',
-                                         json=envelope, headers=self.headers,
-                                         timeout=(5, 12), allow_redirects=False)
-            if response.status_code in (401, 403):
-                self._last_error = 'HTTP %d: access denied' % response.status_code
-                return {}
-            if response.status_code != 200:
-                self._last_error = 'HTTP %d' % response.status_code
-                return {}
-            obj = response.json()
-            if not isinstance(obj, dict) or str(obj.get('status')) != '1':
-                self._last_error = 'API rejected request'
-                return {}
-            value = obj.get('data')
-            if isinstance(value, dict):
+        endpoint = path.split('?', 1)[0]
+        listing = (endpoint in ('/api/videos', '/api/search') or
+                   endpoint.startswith('/api/videos/category/'))
+        public_catalog = listing or bool(re.fullmatch(r'/api/videos/[0-9]+', endpoint))
+        transports = ('edge', 'direct') if method == 'GET' and public_catalog else ('edge',)
+        errors = []
+        for transport in transports:
+            try:
+                if transport == 'edge':
+                    response = self.session.post(self.SITE + '/api/edge/request',
+                                                 json=envelope, headers=self.headers,
+                                                 timeout=(5, 12), allow_redirects=False)
+                else:
+                    response = self.session.get(self.SITE + path, headers=self.headers,
+                                                timeout=(5, 12), allow_redirects=False)
+                if response.status_code in (401, 403):
+                    self._last_error = 'HTTP %d: access denied' % response.status_code
+                    return {}
+                if response.status_code != 200:
+                    errors.append('%s HTTP %d' % (transport, response.status_code))
+                    continue
+                obj = response.json()
+                if not isinstance(obj, dict):
+                    errors.append(transport + ': invalid envelope')
+                    continue
+                # Older public endpoints may omit the envelope status field.
+                # An explicit business rejection must not trigger alternate access.
+                status = obj.get('status')
+                if status is not None and str(status).lower() not in ('1', 'true'):
+                    self._last_error = 'API rejected request'
+                    return {}
+                value = obj.get('data', obj)
+                if isinstance(value, list):
+                    value = {'items': value}
+                if not isinstance(value, dict) or not value:
+                    errors.append(transport + ': invalid API data')
+                    continue
+                if listing and not isinstance(value.get('items'), list):
+                    errors.append(transport + ': missing items')
+                    continue
                 self._last_error = ''
+                self._last_transport = transport
                 return value
-            if isinstance(value, list):
-                self._last_error = ''
-                return {'items': value}
-            self._last_error = 'invalid API data'
-        except (requests.RequestException, ValueError, TypeError) as exc:
-            self._last_error = type(exc).__name__
+            except (requests.RequestException, ValueError, TypeError) as exc:
+                errors.append(transport + ': ' + type(exc).__name__)
+        self._last_error = '/'.join(errors)[:160] or 'API returned no data'
         return {}
 
     def _get_json(self, path):
@@ -772,7 +795,8 @@ class Spider(BaseSpider):
             return {'version': self.VERSION,
                     'proxy_mode': getattr(self, '_proxy_mode', 'uninitialized'),
                     'proxy_alive': bool(getattr(self, '_http_server', None)),
-                    'last_api_error': getattr(self, '_last_error', '')}
+                    'last_api_error': getattr(self, '_last_error', ''),
+                    'last_api_transport': getattr(self, '_last_transport', '')}
         return {}
 
     def destroy(self):

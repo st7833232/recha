@@ -182,10 +182,12 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v13-catalog-filter-pagination'
+    VERSION = '2026-12-05-v14-catalog-bounded-parallel'
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
+    CATALOG_CACHE_SECONDS = 600
+    CATALOG_WORKERS = 3
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
@@ -767,62 +769,85 @@ class Spider(BaseSpider):
         with self._catalog_lock:
             now = time.monotonic()
             state = self._catalog_cache.get(key)
-            if state is None or now - state['at'] >= self.FILTER_CACHE_SECONDS:
+            if state is None or now - state['at'] >= self.CATALOG_CACHE_SECONDS:
                 if key not in self._catalog_cache and len(self._catalog_cache) >= self.CATALOG_CACHE_LIMIT:
                     oldest = min(self._catalog_cache, key=lambda k: self._catalog_cache[k]['at'])
                     self._catalog_cache.pop(oldest, None)
-                state = {'at': now, 'rows': [], 'seen': set(), 'next': 1, 'done': False}
+                state = {'at': now, 'rows': [], 'seen': set(), 'next': 1,
+                         'done': False, 'last_page': 0}
                 self._catalog_cache[key] = state
             matched = [row for row in state['rows']
                        if self._catalog_matches(row, tid, sort, tag, status)]
+            request_count = 0
+            started = time.monotonic()
             while len(matched) < target and not state['done']:
-                upstream_page = state['next']
-                data = self._get_json(self._videos_query_path(
-                    tid, upstream_page, sort, size=self.CATALOG_SCAN_SIZE))
-                if not isinstance(data, dict) or not data:
-                    # Do not mistake an upstream failure for the last page.
-                    self._catalog_diagnostics = {'category': tid, 'sort': sort,
-                        'tag': tag, 'status': status, 'page': page,
-                        'upstream_page': upstream_page, 'error': 'upstream request failed'}
-                    raise RuntimeError('Catalog request failed; retry the same page')
-                rows = data.get('items')
-                if rows is None:
-                    rows = data.get('list')
-                if not isinstance(rows, list):
-                    raise RuntimeError('Catalog response has no item list')
-                pagination = data.get('pagination') or {}
-                if not isinstance(pagination, dict):
-                    pagination = {}
-                reported_pages = self._catalog_int(pagination.get('pages'))
-                reported_size = self._catalog_int(pagination.get('size'))
-                reported_total = self._catalog_int(pagination.get('total'), -1)
-                new_count = 0
-                for row in rows:
-                    if not isinstance(row, dict):
-                        continue
-                    raw_id = row.get('id') if row.get('id') is not None else row.get('video_id')
-                    if raw_id is None or str(raw_id) in state['seen']:
-                        continue
-                    state['seen'].add(str(raw_id))
-                    state['rows'].append(row)
-                    new_count += 1
-                    if self._catalog_matches(row, tid, sort, tag, status):
-                        matched.append(row)
-                done = (not rows or
-                        (reported_pages > 0 and upstream_page >= reported_pages) or
-                        (reported_total >= 0 and reported_size > 0 and
-                         upstream_page * reported_size >= reported_total))
-                if rows and not new_count and not done:
-                    # Repeated pages must not create an infinite loop or a fake total.
-                    raise RuntimeError('Catalog returned a duplicate upstream page')
-                state['next'] += 1
-                state['done'] = done
+                first = state['next']
+                last = state['last_page']
+                # Discover real pagination from the first response. Once known,
+                # fetch at most three consecutive pages together, in source order.
+                width = min(self.CATALOG_WORKERS, max(1, last - first + 1)) if last else 1
+                pages = list(range(first, first + width))
+                def load(number):
+                    return self._get_json(self._videos_query_path(
+                        tid, number, sort, size=self.CATALOG_SCAN_SIZE))
+                if width == 1:
+                    batch = [load(first)]
+                else:
+                    with ThreadPoolExecutor(max_workers=width) as pool:
+                        batch = list(pool.map(load, pages))
+                request_count += len(pages)
+                for upstream_page, data in zip(pages, batch):
+                    if not isinstance(data, dict) or not data:
+                        # Do not mistake an upstream failure for the last page.
+                        self._catalog_diagnostics = {'category': tid, 'sort': sort,
+                            'tag': tag, 'status': status, 'page': page,
+                            'upstream_page': upstream_page, 'error': 'upstream request failed'}
+                        raise RuntimeError('Catalog request failed; retry the same page')
+                    rows = data.get('items')
+                    if rows is None:
+                        rows = data.get('list')
+                    if not isinstance(rows, list):
+                        raise RuntimeError('Catalog response has no item list')
+                    pagination = data.get('pagination') or {}
+                    if not isinstance(pagination, dict):
+                        pagination = {}
+                    reported_pages = self._catalog_int(pagination.get('pages'))
+                    reported_size = self._catalog_int(pagination.get('size'))
+                    reported_total = self._catalog_int(pagination.get('total'), -1)
+                    if reported_pages > 0:
+                        state['last_page'] = reported_pages
+                    elif reported_total >= 0 and reported_size > 0:
+                        state['last_page'] = (reported_total + reported_size - 1) // reported_size
+                    new_count = 0
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        raw_id = row.get('id') if row.get('id') is not None else row.get('video_id')
+                        if raw_id is None or str(raw_id) in state['seen']:
+                            continue
+                        state['seen'].add(str(raw_id))
+                        state['rows'].append(row)
+                        new_count += 1
+                        if self._catalog_matches(row, tid, sort, tag, status):
+                            matched.append(row)
+                    done = (not rows or
+                            (reported_pages > 0 and upstream_page >= reported_pages) or
+                            (reported_total >= 0 and reported_size > 0 and
+                             upstream_page * reported_size >= reported_total))
+                    if rows and not new_count and not done:
+                        # Repeated pages must not create an infinite loop or a fake total.
+                        raise RuntimeError('Catalog returned a duplicate upstream page')
+                    state['next'] += 1
+                    state['done'] = done
+                    if done:
+                        break
             count = len(matched)
             visible = matched[(page - 1) * limit:page * limit]
             self._catalog_diagnostics = {'category': tid, 'sort': sort,
                 'tag': tag, 'status': status, 'page': page,
                 'upstream_pages': state['next'] - 1, 'matches_seen': count,
-                'total_exact': state['done']}
+                'total_exact': state['done'], 'requests': request_count,
+                'scan_ms': int((time.monotonic() - started) * 1000)}
             # Until the source is exhausted, total is a lower bound, but a next
             # display page is advertised only after finding its first match.
             result = {'items': visible, 'pagination': {'page': page,

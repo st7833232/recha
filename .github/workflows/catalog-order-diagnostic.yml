@@ -17,12 +17,12 @@ jobs:
         run: |
           python -m pip install playwright requests beautifulsoup4
           python -m playwright install --with-deps chromium
-      - name: Inspect public server-rendered catalog structure v5
+      - name: Validate raw catalog pagination and embedded data v6
         shell: bash
         run: |
           python - <<'PY'
-          import json, re
-          from urllib.parse import urlsplit, urljoin
+          import json,re,time
+          from urllib.parse import urlsplit
           from bs4 import BeautifulSoup
           from playwright.sync_api import sync_playwright
           import requests
@@ -31,78 +31,57 @@ jobs:
           s.headers.update({'User-Agent':'Mozilla/5.0','Accept':'text/html,application/xhtml+xml'})
           def emit(kind,**data):
               print('CATALOG_DIAG '+json.dumps({'kind':kind,**data},ensure_ascii=True),flush=True)
-          def clean_path(value):
-              u=urlsplit(urljoin(origin+'/',value or ''))
-              if u.hostname!='huangguoai.com': return None
-              return u.path
-          def ids(grid):
-              return list(dict.fromkeys(m.group(1) for a in grid.select('a[href*="/video/"]') for m in [re.search(r'/video/(\d+)',a.get('href',''))] if m))
-          def attrs(e):
-              return {k:v for k,v in e.attrs.items() if k in ('class','id','data-tab','data-channel-panel','data-panel-total','data-pc-feed-count','data-hydrated','data-page','data-next-page','data-total-pages','data-sort')}
-          terms=['data-channel-panel','data-panel-total','hg-channel-tabs','hg-card-grid','data-pc-feed-count','hydrate','loadMore','pagination']
-          def raw_snapshot(path):
-              try:
-                  r=s.get(origin+path,timeout=15)
-                  soup=BeautifulSoup(r.text,'html.parser')
-                  groups=[{'attrs':attrs(g),'ids':ids(g)[:45],'count':len(ids(g))} for g in soup.select('.hg-card-grid')]
-                  controls=[{'attrs':attrs(e),'href':clean_path(e.get('href')) if e.get('href') else None} for e in soup.select('.hg-channel-tabs__item, [rel=next], .pagination a, [data-next-page], [data-page]')][:35]
-                  inline=[]
-                  for i,t in enumerate(soup.find_all('script')):
-                      if t.get('src'): continue
-                      body=t.get_text() or t.string or ''
-                      if not isinstance(body,str): continue
-                      hits={k:body.count(k) for k in terms if k in body}
-                      if hits: inline.append({'index':i,'bytes':len(body),'markers':hits})
-                  card=soup.select_one('.hg-card-grid a[href*="/video/"]')
-                  structure=[]
-                  if card:
-                      for e in [card,*list(card.parents)[:3]]:
-                          structure.append({'tag':e.name,'classes':e.get('class',[]),'data_keys':[k for k in e.attrs if k.startswith('data-')],'child_tags':[(c.name,c.get('class',[])) for c in e.find_all(recursive=False)[:12]]})
-                  emit('raw',path=path,http=r.status_code,final_path=urlsplit(r.url).path,groups=groups,controls=controls,inline=inline,card_structure=structure)
-              except Exception as e: emit('raw_error',path=path,error=type(e).__name__)
-          for path in ['/ai-duanju/','/ai-manju/','/original/','/newest']:
-              raw_snapshot(path)
+          def ids(node):
+              if node is None:return []
+              return list(dict.fromkeys(m.group(1) for a in node.select('a[href*="/video/"]') for m in [re.search(r'/video/(\d+)',a.get('href',''))] if m))
+          def raw(path,selection):
+              start=time.monotonic()
+              r=s.get(origin+path,timeout=15)
+              soup=BeautifulSoup(r.text,'html.parser')
+              panel=soup.select_one('.hg-card-grid[data-channel-panel="'+selection+'"]') if selection!='original' else soup.select_one('.hg-card-grid.is-active')
+              order=ids(panel)
+              candidates=[]
+              for e in soup.find_all(['template','script']):
+                  if e.name=='script' and e.get('src'):continue
+                  value=e.decode_contents()
+                  normalized=value.replace(r'\/','/').replace(r'\u002F','/').replace(r'\u002f','/')
+                  seq=list(dict.fromkeys(re.findall(r'/video/(\d+)',normalized)))
+                  if not seq:continue
+                  candidates.append({'tag':e.name,'id':e.get('id'),'type':e.get('type'),'data_keys':[k for k in e.attrs if k.startswith('data-')],'count':len(seq),'ids':seq[:45]})
+              emit('raw',path=path,selection=selection,http=r.status_code,elapsed_ms=int((time.monotonic()-start)*1000),ids=order[:45],count=len(order),panel=panel.get('data-channel-panel') if panel else None,active=panel is not None and 'is-active' in panel.get('class',[]),embedded=candidates[:12])
+              return order,candidates
+          paths=[]
+          for channel in ('ai-duanju','ai-manju'):
+              for p in (1,2,3):
+                  paths.append(('/'+channel+'/'+(str(p)+'/' if p>1 else ''),'latest',channel,p))
+                  paths.append(('/'+channel+'/hot/'+(str(p)+'/' if p>1 else ''),'hot',channel,p))
+          for channel,route in [('all','/original/'),('ai-duanju','/original/duanju/'),('ai-manju','/original/manju/')]:
+              for p in (1,2):
+                  paths.append((route+(str(p)+'/' if p>1 else ''),'original',channel,p))
+          results={}
           with sync_playwright() as pw:
               browser=pw.chromium.launch(headless=True)
-              ctx=browser.new_context()
-              page=ctx.new_page()
+              page=browser.new_page()
               page.route('**/*',lambda r:r.abort() if r.request.resource_type in ('image','media','font') else r.continue_())
-              seen=set()
-              phase='initial'
-              def capture(r):
-                  q=r.request
-                  u=urlsplit(q.url)
-                  if u.hostname!='huangguoai.com' or q.resource_type not in ('xhr','fetch','document'): return
-                  # Record only first-party request paths/status; never headers,
-                  # tokens, query strings, response bodies or media.
-                  key=(phase,q.method,u.path,r.status)
-                  if key not in seen:
-                      seen.add(key);emit('network',phase=phase,method=q.method,path=u.path,http=r.status)
-              page.on('response',capture)
-              def state():
-                  return page.evaluate(r"""() => {
-                    const grid=document.querySelector('.hg-card-grid.is-active');
-                    const ids=grid?[...new Set([...grid.querySelectorAll('a[href*="/video/"]')].map(a=>(a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1]).filter(Boolean))]:[];
-                    const controls=[...document.querySelectorAll('main button,main a[rel="next"],main [data-page],main [data-next-page]')].map(e=>({label:(e.textContent||'').trim().slice(0,40),classes:[...e.classList],keys:[...e.attributes].map(a=>a.name).filter(k=>k.startsWith('data-')),href:e.getAttribute('href')?.split('?')[0]})).filter(e=>/加载|載入|更多|下一页|下一頁|下页|下頁|page|load|next/i.test([e.label,...e.classes,...e.keys].join(' '))).slice(0,20);
-                    return {ids:ids.slice(0,80),count:ids.length,controls,scroll:{height:document.documentElement.scrollHeight,viewport:innerHeight},grid: grid?Object.fromEntries([...grid.attributes].filter(a=>['data-channel-panel','data-panel-total','data-hydrated','data-pc-feed-count'].includes(a.name)).map(a=>[a.name,a.value])):{}};
-                  }""")
-              for path in ['/ai-duanju/','/ai-manju/','/original/']:
-                  phase=path+':initial'
+              for path,selection,channel,p in paths:
                   try:
-                      page.goto(origin+path,wait_until='domcontentloaded',timeout=30000)
-                      page.wait_for_timeout(1500)
-                      emit('rendered',phase=phase,**state())
-                      for tab in ['latest','hot']:
-                          phase=path+':'+tab
-                          button=page.locator('.hg-channel-tabs__item[data-tab="'+tab+'"]')
-                          if button.count():
-                              button.first.click(timeout=5000)
-                              page.wait_for_timeout(1200)
-                              emit('rendered',phase=phase,**state())
-                          phase+=':scroll'
-                          page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')
-                          page.wait_for_timeout(1200)
-                          emit('rendered',phase=phase,**state())
-                  except Exception as e:emit('browser_error',phase=phase,error=type(e).__name__)
+                      order,candidates=raw(path,selection)
+                      r=page.goto(origin+path,wait_until='domcontentloaded',timeout=30000)
+                      page.wait_for_timeout(600)
+                      if selection!='original':
+                          tab=page.locator('.hg-channel-tabs__item[data-tab="'+selection+'"]')
+                          if tab.count():
+                              tab.first.click(timeout=3500)
+                              page.wait_for_timeout(400)
+                      expected=page.locator('.hg-card-grid.is-active a[href*="/video/"]').evaluate_all(r"""els=>[...new Set(els.map(a=>(a.getAttribute('href')||'').match(/\/video\/(\d+)/)?.[1]).filter(Boolean))]""")
+                      exact=bool(expected) and order==expected
+                      matches=[{'tag':e['tag'],'id':e['id'],'type':e['type'],'count':e['count']} for e in candidates if e['count']==len(expected) and e['ids']==expected[:45]]
+                      emit('compare',path=path,selection=selection,channel=channel,page=p,http=r.status if r else None,expected_count=len(expected),expected_ids=expected[:45],raw_exact=exact,embedded_exact=matches)
+                      results[(channel,selection,p)]=expected
+                  except Exception as e:emit('error',path=path,error=type(e).__name__)
               browser.close()
+          for (channel,selection,p),order in results.items():
+              if p<=1:continue
+              prev=results.get((channel,selection,p-1),[])
+              emit('pagination',channel=channel,selection=selection,page=p,count=len(order),previous_count=len(prev),overlap=len(set(order)&set(prev)),identical=order==prev)
           PY

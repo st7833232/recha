@@ -182,8 +182,10 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v12-fix-extend-filter-parsing'
+    VERSION = '2026-12-05-v13-catalog-filter-pagination'
     FILTER_CACHE_SECONDS = 180
+    CATALOG_SCAN_SIZE = 50
+    CATALOG_CACHE_LIMIT = 8
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
@@ -224,6 +226,9 @@ class Spider(BaseSpider):
         self._lock = threading.RLock()
         self._cover_diagnostics = Counter()
         self._tag_cache = {}
+        self._catalog_lock = threading.RLock()
+        self._catalog_cache = {}
+        self._catalog_diagnostics = {}
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
     @staticmethod
@@ -615,7 +620,7 @@ class Spider(BaseSpider):
         sort_vals = [
             {'n': '最近更新', 'v': 'latest'},
             {'n': '當前最熱', 'v': 'hot'},
-            {'n': '小藍原創', 'v': 'original'},
+            {'n': '黃果原創', 'v': 'original'},
         ]
         status_vals = [
             {'n': '全部狀態', 'v': 'all'},
@@ -668,10 +673,10 @@ class Spider(BaseSpider):
 
         counts = {}
         all_tags = Counter()
-        slugs = [slug for _, slug in self.CATEGORIES if slug not in ('all',) and not slug.startswith('rank:')]
+        slugs = [slug for _, slug in self.CATEGORIES if not slug.startswith('rank:')]
 
         def fetch_slug_tags(slug):
-            data = self._get_json(self._videos_query_path(slug, 1))
+            data = self._get_json(self._videos_query_path(slug, 1, size=self.CATALOG_SCAN_SIZE))
             entries = data.get('items') if isinstance(data, dict) else None
             count = Counter()
             for item in (entries if isinstance(entries, list) else []):
@@ -684,14 +689,13 @@ class Spider(BaseSpider):
                 all_tags.update(count)
         counts['all'] = all_tags
 
-        fallback = ['現代', '都市', '大男主', '熟女', '綠帽']
         options = {}
         for _, slug in self.CATEGORIES:
             if slug.startswith('rank:'):
                 continue
             count = counts.get(slug, Counter())
             observed = sorted(count, key=lambda tag: (-count[tag], tag))
-            options[slug] = observed[:30] if observed else list(fallback)
+            options[slug] = observed or list((saved or {}).get('values', {}).get(slug, []))
         with self._lock:
             self._tag_cache['options'] = {'at': time.monotonic(), 'values': options}
         return options
@@ -717,14 +721,12 @@ class Spider(BaseSpider):
         cid = item.get('cate_id')
         if cid is None and isinstance(item.get('category'), dict):
             cid = item['category'].get('id')
-        if cid is not None and str(cid) == str(tid):
-            return True
-        # 若搜尋結果未帶 cate_id，預設放行避免誤殺
-        return cid is None
+        # The category-scoped list is authoritative when the card omits its ID.
+        return cid is None or str(cid) == str(tid)
 
     @staticmethod
-    def _videos_query_path(tid, page, sort='latest'):
-        q = {'page': page, 'size': 20}
+    def _videos_query_path(tid, page, sort='latest', size=20):
+        q = {'page': page, 'size': size}
         if tid != 'all':
             q['cate_id'] = tid
         if sort == 'hot':
@@ -733,6 +735,100 @@ class Spider(BaseSpider):
             q['sort'] = 'hot_window'
             q['is_original'] = 1
         return '/api/videos?' + urlencode(q)
+
+    def _catalog_matches(self, item, tid, sort, tag, status):
+        if not self._match_category(item, tid):
+            return False
+        if sort == 'original' and self._flag(item.get('is_original')) is not True:
+            return False
+        if tag != 'all' and tag not in self._clean_tags(item):
+            return False
+        finished = self._flag(item.get('is_finished'))
+        if status == 'finished' and finished is not True:
+            return False
+        if status == 'ongoing' and finished is not False:
+            return False
+        return True
+
+    @staticmethod
+    def _catalog_int(value, default=0):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _filtered_catalog(self, tid, page, sort, tag, status):
+        # Keep the upstream ordering, filter BEFORE slicing into display pages,
+        # and share raw pages across filter combinations with the same sort.
+        self._ready()
+        limit = 20
+        key = (tid, sort)
+        target = page * limit + 1
+        with self._catalog_lock:
+            now = time.monotonic()
+            state = self._catalog_cache.get(key)
+            if state is None or now - state['at'] >= self.FILTER_CACHE_SECONDS:
+                if key not in self._catalog_cache and len(self._catalog_cache) >= self.CATALOG_CACHE_LIMIT:
+                    oldest = min(self._catalog_cache, key=lambda k: self._catalog_cache[k]['at'])
+                    self._catalog_cache.pop(oldest, None)
+                state = {'at': now, 'rows': [], 'seen': set(), 'next': 1, 'done': False}
+                self._catalog_cache[key] = state
+            matched = [row for row in state['rows']
+                       if self._catalog_matches(row, tid, sort, tag, status)]
+            while len(matched) < target and not state['done']:
+                upstream_page = state['next']
+                data = self._get_json(self._videos_query_path(
+                    tid, upstream_page, sort, size=self.CATALOG_SCAN_SIZE))
+                if not isinstance(data, dict) or not data:
+                    # Do not mistake an upstream failure for the last page.
+                    self._catalog_diagnostics = {'category': tid, 'sort': sort,
+                        'tag': tag, 'status': status, 'page': page,
+                        'upstream_page': upstream_page, 'error': 'upstream request failed'}
+                    raise RuntimeError('Catalog request failed; retry the same page')
+                rows = data.get('items')
+                if rows is None:
+                    rows = data.get('list')
+                if not isinstance(rows, list):
+                    raise RuntimeError('Catalog response has no item list')
+                pagination = data.get('pagination') or {}
+                if not isinstance(pagination, dict):
+                    pagination = {}
+                reported_pages = self._catalog_int(pagination.get('pages'))
+                reported_size = self._catalog_int(pagination.get('size'))
+                reported_total = self._catalog_int(pagination.get('total'), -1)
+                new_count = 0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    raw_id = row.get('id') if row.get('id') is not None else row.get('video_id')
+                    if raw_id is None or str(raw_id) in state['seen']:
+                        continue
+                    state['seen'].add(str(raw_id))
+                    state['rows'].append(row)
+                    new_count += 1
+                    if self._catalog_matches(row, tid, sort, tag, status):
+                        matched.append(row)
+                done = (not rows or
+                        (reported_pages > 0 and upstream_page >= reported_pages) or
+                        (reported_total >= 0 and reported_size > 0 and
+                         upstream_page * reported_size >= reported_total))
+                if rows and not new_count and not done:
+                    # Repeated pages must not create an infinite loop or a fake total.
+                    raise RuntimeError('Catalog returned a duplicate upstream page')
+                state['next'] += 1
+                state['done'] = done
+            count = len(matched)
+            visible = matched[(page - 1) * limit:page * limit]
+            self._catalog_diagnostics = {'category': tid, 'sort': sort,
+                'tag': tag, 'status': status, 'page': page,
+                'upstream_pages': state['next'] - 1, 'matches_seen': count,
+                'total_exact': state['done']}
+            # Until the source is exhausted, total is a lower bound, but a next
+            # display page is advertised only after finding its first match.
+            result = {'items': visible, 'pagination': {'page': page,
+                'pages': max(1, (count + limit - 1) // limit),
+                'size': limit, 'total': count}}
+        return self._list(result)
 
     def _cover_event(self, name):
         self._ready()
@@ -760,9 +856,9 @@ class Spider(BaseSpider):
         rank = item.get('rank')
         if rank is not None and str(rank).isdigit() and int(rank) > 0:
             badges.append(f'#{int(rank)}')
-        if item.get('is_original') in (1, True):
+        if self._flag(item.get('is_original')) is True:
             badges.append('原創')
-        if item.get('is_finished'):
+        if self._flag(item.get('is_finished')) is True:
             badges.append('已完結')
         if n:
             badges.append('%d 集' % n)
@@ -791,9 +887,10 @@ class Spider(BaseSpider):
                 'total': int(p.get('total') or len(items))}
 
     def homeVideoContent(self):
-        return self._list(self._get_json('/api/videos?page=1&size=20'))
+        return self._list(self._get_json(self._videos_query_path('all', 1)))
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
+        tid = str(tid)
         valid_tids = {slug for _, slug in self.CATEGORIES}
         if tid not in valid_tids:
             return self._list({})
@@ -813,63 +910,20 @@ class Spider(BaseSpider):
         tag_by = str(ext.get('tag') or 'all').strip()
         status_by = str(ext.get('status') or 'all').strip()
 
-        # 若選擇了「題材標籤」，直接使用全站搜尋端點取回完整標籤片單，再依分類與狀態過濾
-        if tag_by not in ('', 'all'):
-            s_data = self._get_json('/api/search?' + urlencode({
-                'q': tag_by, 'page': page, 'size': 30}))
-            raw_items = s_data.get('items') if isinstance(s_data, dict) else []
-            matched = []
-            for item in (raw_items or []):
-                if not isinstance(item, dict):
-                    continue
-                if not self._match_category(item, tid):
-                    continue
-                # 優先比對 tags 陣列，若該作品未標記 tags 則保留搜尋結果
-                tags = self._clean_tags(item)
-                if tags and tag_by not in tags:
-                    continue
-                if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
-                    continue
-                if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
-                    continue
-                matched.append(item)
+        if sort_by not in ('latest', 'hot', 'original'):
+            sort_by = 'latest'
+        if status_by not in ('finished', 'ongoing'):
+            status_by = 'all'
+        if not tag_by:
+            tag_by = 'all'
 
-            if sort_by in ('hot', 'original'):
-                matched.sort(key=lambda x: float(x.get('hot') or 0), reverse=True)
-                if sort_by == 'original':
-                    matched = [x for x in matched if x.get('is_original') in (1, True)] or matched
+        if tag_by != 'all' or status_by != 'all':
+            return self._filtered_catalog(tid, page, sort_by, tag_by, status_by)
 
-            p = s_data.get('pagination') if isinstance(s_data, dict) else {}
-            return self._list({
-                'items': matched,
-                'pagination': {
-                    'page': page,
-                    'pages': int((p or {}).get('pages') or page),
-                    'size': 20,
-                    'total': int((p or {}).get('total') or len(matched)),
-                }
-            })
-
-        # 未選題材標籤時，直接走官網原生 cate_id + sort (hot_window / is_original)
-        data = self._get_json(self._videos_query_path(tid, page, sort=sort_by))
-        if not isinstance(data, dict):
-            return self._list({})
-
-        if status_by not in ('', 'all'):
-            raw_items = data.get('items') or []
-            filtered = []
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
-                    continue
-                if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
-                    continue
-                filtered.append(item)
-            data = dict(data)
-            data['items'] = filtered
-
-        return self._list(data)
+        # Native unfiltered listing: same ordering and pagination as upstream.
+        self._catalog_diagnostics = {'category': tid, 'sort': sort_by,
+            'tag': tag_by, 'status': status_by, 'page': page, 'native': True}
+        return self._list(self._get_json(self._videos_query_path(tid, page, sort=sort_by)))
 
     def searchContent(self, key, quick=False, pg='1'):
         if not str(key or '').strip():
@@ -987,7 +1041,8 @@ class Spider(BaseSpider):
                     'cover_mode': getattr(self, '_cover_mode', 'uninitialized'),
                     'proxy_alive': bool(getattr(self, '_http_server', None)),
                     'last_api_error': getattr(self, '_last_error', ''),
-                    'cover_diagnostics': dict(getattr(self, '_cover_diagnostics', {}))}
+                    'cover_diagnostics': dict(getattr(self, '_cover_diagnostics', {})),
+                    'catalog_diagnostics': dict(getattr(self, '_catalog_diagnostics', {}))}
         return {}
 
     def destroy(self):

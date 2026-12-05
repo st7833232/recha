@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """黃果短劇 / TVBox + WebHTV compatible Python spider (2026-12).
 
-Public catalog and freely reachable HLS only. No account or DRM bypass.
-Fixes encrypted CDN thumbnails and offers local/Base64/file cover modes for iOS.
+Aligned with upstream API protocols (cate_id, hot_window, is_original, ranks)
+and supports iOS Base64/file AES-CBC cover decryption.
 """
 import re
 import sys
@@ -16,7 +16,6 @@ import json
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit, parse_qs
 
@@ -168,20 +167,28 @@ class Spider(BaseSpider):
     SITE = 'https://huangguoai.com'
     UA = ('Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36')
+
+    # 對應官網真實分類 ID (cate_id) 與官方三大榜單
     CATEGORIES = (
         ('全部作品', 'all'),
-        ('AI 成人短劇', 'ai-duanju'),
-        ('AI 成人漫劇', 'ai-manju'),
-        ('AI 換臉', 'ai-huanlian'),
-        ('AI 魔改', 'ai-mogai'),
+        ('AI 成人短劇', '24'),
+        ('AI 成人漫劇', '25'),
+        ('熱播榜', 'rank:hot'),
+        ('推薦榜', 'rank:recommend'),
+        ('潛力榜', 'rank:potential'),
     )
-    VERSION = '2026-12-05-v9-elcvgx-cdn-fix'
-    FILTER_SCAN_PAGES = 12
+    CATEGORY_ROUTES = {
+        '24': 'ai-duanju',
+        '25': 'ai-manju',
+        '26': 'ai-huanlian',
+        '27': 'ai-mogai',
+    }
+    VERSION = '2026-12-05-v11-upstream-cate-and-ranks'
     FILTER_CACHE_SECONDS = 180
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（雙平台 v7）'
+        return '黃果短劇（官方同步版）'
 
     def init(self, extend=''):
         opts = {}
@@ -224,7 +231,6 @@ class Spider(BaseSpider):
         self._img_cache = {}
         self._lock = threading.RLock()
         self._cover_diagnostics = Counter()
-        self._filter_cache = {}
         self._tag_cache = {}
         self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
@@ -477,13 +483,11 @@ class Spider(BaseSpider):
             if p.port not in (None, 443):
                 return False
             if image:
-                return (host in ('pic.elcvgx.com', 'pic.drleao.cn', 'new.drleao.cn',
-                                 'new2.drleao.cn', 'image.drleao.cn',
-                                 'pic.eanfog.cn', 'pic.zdmhyg.cn', 'pic.tuafjz.cn',
-                                 'pic.qnlycc.cn')
+                return (host.startswith('pic.')
+                        or host in ('new.drleao.cn', 'new2.drleao.cn', 'image.drleao.cn')
                         or host.endswith('.elcvgx.com')
-                        or host.endswith('.drleao.cn')
-                        or bool(re.fullmatch(r'pic\.[a-z0-9-]+\.(?:cn|com|net|xyz|top)', host)))
+                        or host.endswith('.qnlycc.cn')
+                        or host.endswith('.drleao.cn'))
             return (host in ('yd-hls.hzjvlo.cn', 'yd-lphu-hls.hzjvlo.cn',
                              'tp3.drleao.cn') or host.endswith('.hzjvlo.cn')
                     or host.endswith('.drleao.cn') or host.endswith('.elcvgx.com'))
@@ -588,10 +592,34 @@ class Spider(BaseSpider):
         return '', headers
 
     def homeContent(self, filter=False):
+        tag_options = self._tag_filter_options()
+        sort_vals = [
+            {'n': '最近更新', 'v': 'latest'},
+            {'n': '當前最熱', 'v': 'hot'},
+            {'n': '小藍原創', 'v': 'original'},
+        ]
+        status_vals = [
+            {'n': '全部狀態', 'v': 'all'},
+            {'n': '已完結', 'v': 'finished'},
+            {'n': '連載中', 'v': 'ongoing'},
+        ]
+        filters = {}
+        for _, slug in self.CATEGORIES:
+            # 榜單分類直接顯示官網榜單順序，不套用一般排序
+            if slug.startswith('rank:'):
+                filters[slug] = []
+                continue
+            tags = tag_options.get(slug) or []
+            tag_vals = [{'n': '全部題材', 'v': 'all'}] + [{'n': t, 'v': t} for t in tags]
+            filters[slug] = [
+                {'key': 'sort', 'name': '排序', 'value': sort_vals},
+                {'key': 'tag', 'name': '題材', 'value': tag_vals},
+                {'key': 'status', 'name': '狀態', 'value': status_vals},
+            ]
         return {
             'class': [{'type_id': slug, 'type_name': name}
                       for name, slug in self.CATEGORIES],
-            'filters': {},
+            'filters': filters,
         }
 
     @staticmethod
@@ -601,6 +629,8 @@ class Spider(BaseSpider):
             return []
         found = []
         for value in raw:
+            if isinstance(value, dict):
+                value = value.get('name') or value.get('title')
             if not isinstance(value, str):
                 continue
             tag = value.strip()
@@ -620,21 +650,27 @@ class Spider(BaseSpider):
 
         counts = {}
         all_tags = Counter()
-        for _, slug in self.CATEGORIES:
-            if slug == 'all':
-                continue
-            data = self._get_json(self._catalog_path(slug, 1))
+        slugs = [slug for _, slug in self.CATEGORIES if slug not in ('all',) and not slug.startswith('rank:')]
+
+        def fetch_slug_tags(slug):
+            data = self._get_json(self._videos_query_path(slug, 1))
             entries = data.get('items') if isinstance(data, dict) else None
             count = Counter()
             for item in (entries if isinstance(entries, list) else []):
                 count.update(self._clean_tags(item))
-            counts[slug] = count
-            all_tags.update(count)
+            return slug, count
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for slug, count in pool.map(fetch_slug_tags, slugs):
+                counts[slug] = count
+                all_tags.update(count)
         counts['all'] = all_tags
 
         fallback = ['現代', '都市', '大男主', '熟女', '綠帽']
         options = {}
         for _, slug in self.CATEGORIES:
+            if slug.startswith('rank:'):
+                continue
             count = counts.get(slug, Counter())
             observed = sorted(count, key=lambda tag: (-count[tag], tag))
             options[slug] = observed[:30] if observed else list(fallback)
@@ -657,61 +693,19 @@ class Spider(BaseSpider):
         return None
 
     @staticmethod
-    def _metric(item, name):
-        try:
-            return float(item.get(name) or 0)
-        except (TypeError, ValueError, OverflowError):
-            return 0.0
-
-    @staticmethod
-    def _catalog_path(tid, page):
-        params = urlencode({'page': page, 'size': 20})
-        if tid == 'all':
-            return '/api/videos?' + params
-        return '/api/videos/category/%s?%s' % (tid, params)
-
-    def _recent_catalog(self, tid):
-        self._ready()
-        now = time.monotonic()
-        with self._lock:
-            saved = self._filter_cache.get(tid)
-            if saved and now - saved['at'] < self.FILTER_CACHE_SECONDS:
-                return list(saved['items']), saved['scanned'], saved['complete']
-
-        all_items, ids = [], set()
-        complete = False
-        scanned = 0
-        for source_page in range(1, self.FILTER_SCAN_PAGES + 1):
-            data = self._get_json(self._catalog_path(tid, source_page))
-            entries = data.get('items') if isinstance(data, dict) else None
-            if not isinstance(entries, list):
-                break
-            scanned += 1
-            for item in entries:
-                if not isinstance(item, dict) or item.get('id') is None:
-                    continue
-                video_id = str(item['id'])
-                if video_id not in ids:
-                    ids.add(video_id)
-                    all_items.append(item)
-            p = data.get('pagination') or {}
-            try:
-                page_count = int(p.get('pages') or 0)
-            except (ValueError, TypeError):
-                page_count = 0
-            if not entries or (page_count and source_page >= page_count) or len(entries) < 20:
-                complete = True
-                break
-
-        if scanned:
-            with self._lock:
-                self._filter_cache[tid] = {
-                    'at': time.monotonic(), 'items': all_items,
-                    'scanned': scanned, 'complete': complete,
-                }
-                if len(self._filter_cache) > len(self.CATEGORIES):
-                    self._filter_cache.pop(next(iter(self._filter_cache)))
-        return all_items, scanned, complete
+    def _videos_query_path(tid, page, sort='latest', tag=''):
+        """依官網真實協定組裝 /api/videos 查詢參數（cate_id / hot_window / is_original）"""
+        q = {'page': page, 'size': 20}
+        if tid != 'all':
+            q['cate_id'] = tid
+        if sort == 'hot':
+            q['sort'] = 'hot_window'
+        elif sort == 'original':
+            q['sort'] = 'hot_window'
+            q['is_original'] = 1
+        if tag and tag != 'all':
+            q['tag'] = tag
+        return '/api/videos?' + urlencode(q)
 
     def _cover_event(self, name):
         self._ready()
@@ -733,10 +727,22 @@ class Spider(BaseSpider):
         return proxy or ''
 
     def _video_item(self, item):
+        # 兼容一般列表 (id) 與官網榜單條目 (video_id + rank + metrics)
+        raw_id = item.get('id') if item.get('id') is not None else item.get('video_id')
         n = int(item.get('episode_count') or 0)
-        rem = ('已完結 · ' if item.get('is_finished') else '') + ('%d 集' % n if n else '')
+        badges = []
+        rank = item.get('rank')
+        if rank is not None and str(rank).isdigit() and int(rank) > 0:
+            badges.append(f'#{int(rank)}')
+        if item.get('is_original') in (1, True):
+            badges.append('原創')
+        if item.get('is_finished'):
+            badges.append('已完結')
+        if n:
+            badges.append('%d 集' % n)
+        rem = ' · '.join(badges)
         return {
-            'vod_id': str(item['id']),
+            'vod_id': str(raw_id),
             'vod_name': item.get('title') or '未命名',
             'vod_pic': self._cover_url(item.get('cover') or ''),
             'vod_remarks': rem,
@@ -748,26 +754,79 @@ class Spider(BaseSpider):
         if not isinstance(data, dict):
             data = {}
         p = data.get('pagination') or {}
-        items = [self._video_item(x) for x in (data.get('items') or [])
-                 if isinstance(x, dict) and x.get('id')]
+        raw_rows = data.get('items') or data.get('list') or []
+        items = [self._video_item(x) for x in raw_rows
+                 if isinstance(x, dict) and (x.get('id') is not None or x.get('video_id') is not None)]
         self._batch_convert_pics(items)
         return {'list': items,
                 'page': int(p.get('page') or 1),
                 'pagecount': int(p.get('pages') or 1),
                 'limit': int(p.get('size') or 20),
-                'total': int(p.get('total') or 0)}
+                'total': int(p.get('total') or len(items))}
 
     def homeVideoContent(self):
         return self._list(self._get_json('/api/videos?page=1&size=20'))
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
-        if tid not in {slug for _, slug in self.CATEGORIES}:
+        valid_tids = {slug for _, slug in self.CATEGORIES}
+        if tid not in valid_tids:
             return self._list({})
         try:
             page = max(1, int(pg or 1))
         except (ValueError, TypeError):
             page = 1
-        return self._list(self._get_json(self._catalog_path(tid, page)))
+
+        # 官方三大榜單端點：/api/ranks/hot, /api/ranks/recommend, /api/ranks/potential
+        if tid.startswith('rank:'):
+            rank_type = tid.split(':', 1)[1]
+            if page > 1:
+                return self._list({'items': [], 'pagination': {'page': page, 'pages': 1, 'size': 20, 'total': 0}})
+            return self._list(self._get_json('/api/ranks/' + rank_type))
+
+        ext = extend if isinstance(extend, dict) else {}
+        sort_by = str(ext.get('sort') or 'latest').strip()
+        tag_by = str(ext.get('tag') or 'all').strip()
+        status_by = str(ext.get('status') or 'all').strip()
+
+        # 直接使用官網原生參數查詢
+        data = self._get_json(self._videos_query_path(tid, page, sort=sort_by, tag=tag_by))
+        if not isinstance(data, dict):
+            return self._list({})
+
+        raw_items = data.get('items') or []
+        # 若上游忽略 tag 或需要過濾 status，在當前頁精準過濾
+        if tag_by not in ('', 'all') or status_by not in ('', 'all'):
+            filtered = []
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                if tag_by not in ('', 'all') and tag_by not in self._clean_tags(item):
+                    continue
+                if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
+                    continue
+                if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
+                    continue
+                filtered.append(item)
+            # 若上游未支援 tag 參數導致本頁全被濾掉，退回全站搜尋並按分類過濾
+            if not filtered and tag_by not in ('', 'all'):
+                s_data = self._get_json('/api/search?' + urlencode({'q': tag_by, 'page': page, 'size': 20}))
+                s_items = s_data.get('items') if isinstance(s_data, dict) else []
+                for item in (s_items or []):
+                    if not isinstance(item, dict):
+                        continue
+                    if tag_by not in self._clean_tags(item):
+                        continue
+                    if status_by == 'finished' and self._flag(item.get('is_finished')) is not True:
+                        continue
+                    if status_by == 'ongoing' and self._flag(item.get('is_finished')) is not False:
+                        continue
+                    filtered.append(item)
+                data = dict(s_data) if isinstance(s_data, dict) else {}
+            else:
+                data = dict(data)
+            data['items'] = filtered
+
+        return self._list(data)
 
     def searchContent(self, key, quick=False, pg='1'):
         if not str(key or '').strip():
@@ -786,7 +845,7 @@ class Spider(BaseSpider):
         for x in item.get('episodes') or []:
             if not isinstance(x, dict) or not str(x.get('ep_num', '')).isdigit():
                 continue
-            if str(x.get('status') or '').lower() in ('locked', 'disabled', 'unavailable'):
+            if str(x.get('status') or '').lower() in ('locked', 'disabled', 'unavailable') or x.get('status') == 0:
                 continue
             eps.append(int(x['ep_num']))
         if not eps:
@@ -800,7 +859,7 @@ class Spider(BaseSpider):
             'vod_year': str(item.get('created_at') or '')[:4],
             'vod_actor': (item.get('author') or {}).get('name', '')
                 if isinstance(item.get('author'), dict) else '',
-            'vod_tag': ','.join(item.get('tags') or []),
+            'vod_tag': ','.join(self._clean_tags(item)),
             'vod_play_from': '黃果直連' + ('$$$黃果代理' if can_proxy else ''),
             'vod_play_url': one + ('$$$' + one if can_proxy else ''),
         })

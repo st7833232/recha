@@ -177,7 +177,7 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-11-13-v6-tags'
+    VERSION = '2026-12-05-v7-playback-validation'
     # The site's JSON category endpoint ignores sort/year/finished parameters.
     # Alternative filters operate over a disclosed, bounded recent-content window.
     FILTER_SCAN_PAGES = 12
@@ -210,6 +210,7 @@ class Spider(BaseSpider):
                     else 'self')
         self._proxy_mode = mode
         self._last_error = ''
+        self._last_playback_error = ''
         self._cdn_headers = {}
         self.headers = {'User-Agent': self.UA, 'Accept': 'application/json',
                         'Referer': self.SITE + '/'}
@@ -486,33 +487,100 @@ class Spider(BaseSpider):
         except (TypeError, ValueError):
             return False
 
-    @staticmethod
-    def _play_url_from(data):
+    @classmethod
+    def _restricted_playback(cls, data):
         if not isinstance(data, dict):
+            return False
+        status = str(data.get('status') or '').strip().lower()
+        if status in ('locked', 'disabled', 'unavailable', 'forbidden',
+                      'preview', 'trial', 'preview_only', 'unauthorized'):
+            return True
+        if any(cls._flag(data.get(k)) is True for k in
+               ('is_locked', 'locked', 'is_preview', 'preview_only',
+                'requires_login', 'requires_payment', 'requires_purchase',
+                'requires_vip', 'is_trial')):
+            return True
+        return any(cls._flag(data.get(k)) is False for k in
+                   ('can_play', 'can_watch', 'has_access', 'authorized'))
+
+    @classmethod
+    def _play_url_from(cls, data):
+        """Select only an explicitly returned, non-preview media source."""
+        if not isinstance(data, dict) or cls._restricted_playback(data):
             return '', {}
         headers = {}
         cdn = data.get('cdn')
         if isinstance(cdn, dict):
             name, value = cdn.get('authKey'), cdn.get('authValue')
             if (isinstance(name, str) and isinstance(value, str) and
+                    '\r' not in value and '\n' not in value and
                     re.fullmatch(r'[A-Za-z][A-Za-z0-9-]{0,63}', name) and
                     name.lower() not in ('host', 'cookie', 'authorization',
                                          'connection', 'transfer-encoding',
                                          'content-length', 'referer', 'origin')):
                 headers[name] = value
-        candidates = [data.get('video_url'), data.get('url'), data.get('play_url')]
+
+        def media(value):
+            if isinstance(value, dict):
+                if cls._restricted_playback(value):
+                    return ''
+                return value.get('url') or value.get('video_url') or ''
+            return value if isinstance(value, str) else ''
+
         streams = data.get('streams')
-        if isinstance(streams, dict):
-            candidates.extend(streams.get(key) for key in ('main', 'avc', 'hevc', 'preview'))
+        streams = streams if isinstance(streams, dict) else {}
+        preview_urls = set()
+        for entry in (data.get('preview'), data.get('preview_url'),
+                      data.get('trial_url'), streams.get('preview'),
+                      streams.get('trial')):
+            if isinstance(entry, dict):
+                entry = entry.get('url') or entry.get('video_url')
+            if isinstance(entry, str):
+                preview_urls.add(entry)
+        candidates = [data.get('video_url'), data.get('url'), data.get('play_url')]
+        candidates.extend(streams.get(k) for k in ('main', 'avc', 'hevc'))
         if isinstance(data.get('videos'), list):
-            candidates.extend(x.get('url') if isinstance(x, dict) else x
-                              for x in data['videos'])
+            candidates.extend(data['videos'])
         candidates.append(data.get('video_url_hevc'))
-        for candidate in candidates:
-            if isinstance(candidate, str) and candidate.startswith('https://'):
-                return candidate, headers
+        for entry in candidates:
+            url = media(entry)
+            if not isinstance(url, str) or url in preview_urls:
+                continue
+            if cls._public_media_url(url):
+                return url, headers
         return '', headers
 
+    def _playlist_duration(self, url, extra):
+        """Inspect only allowlisted public HLS manifests, never media segments.
+
+        Return duration for a complete media playlist, otherwise None.
+        Do not infer entitlement from duration or follow arbitrary redirects.
+        """
+        if not self._valid_url(url) or '.m3u8' not in urlparse(url).path.lower():
+            return None
+        headers = dict({'User-Agent': self.UA, 'Referer': self.SITE + '/',
+                        'Accept': 'application/vnd.apple.mpegurl, */*'}, **extra)
+        try:
+            with self.session.get(url, headers=headers, timeout=(3, 5),
+                                  stream=True, allow_redirects=False) as response:
+                if response.status_code != 200:
+                    return None
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=8192):
+                    body.extend(chunk)
+                    if len(body) > 262144:
+                        return None
+            playlist = body.decode('utf-8-sig', errors='replace').strip()
+            if not playlist.startswith('#EXTM3U') or '#EXT-X-ENDLIST' not in playlist:
+                return None
+            values = re.findall(r'(?m)^#EXTINF:([0-9]+(?:\.[0-9]+)?),', playlist)
+            return sum(float(x) for x in values) if values else None
+        except (requests.RequestException, ValueError, TypeError):
+            return None
+
+    def _playback_failure(self, reason):
+        self._last_playback_error = reason
+        return {'parse': 0, 'jx': 0, 'url': '', 'msg': reason}
 
     def homeContent(self, filter=False):
         """CatVod/TVBox filters, shared by Android and WebHTV iOS."""
@@ -814,15 +882,17 @@ class Spider(BaseSpider):
         if not isinstance(item, dict) or not item:
             return {'list': []}
         eps = []
-        for x in item.get('episodes') or []:
+        episode_rows = item.get('episodes')
+        explicit_episodes = isinstance(episode_rows, list) and bool(episode_rows)
+        for x in episode_rows if explicit_episodes else []:
             if not isinstance(x, dict) or not str(x.get('ep_num', '')).isdigit():
                 continue
-            if str(x.get('status') or '').lower() in ('locked', 'disabled', 'unavailable'):
+            if self._restricted_playback(x):
                 continue
             eps.append(int(x['ep_num']))
-        if not eps:
+        if not eps and not explicit_episodes:
             eps = list(range(1, min(int(item.get('episode_count') or 0), 500) + 1))
-        if not eps and item.get('video_url'):
+        if not eps and not explicit_episodes and item.get('video_url'):
             eps = [1]
         one = '#'.join('第%d集$%s:%d' % (ep, vid, ep) for ep in sorted(set(eps)))
         # Direct and proxy are deliberately separate lines for renderer compatibility.
@@ -839,28 +909,46 @@ class Spider(BaseSpider):
         return {'list': [detail]}
 
     def playerContent(self, flag, pid, vipFlags=None):
+        self._ready()
+        self._last_playback_error = ''
         value = str(pid or '')
         if not re.fullmatch(r'[0-9]+:[0-9]+', value):
-            return {'parse': 0, 'jx': 0, 'url': ''}
+            return self._playback_failure('Invalid episode identifier')
         vid, ep = value.split(':', 1)
-        # The public player endpoint differs between site generations.
-        # Refetch per play; HLS auth_key expires, so no URL cache.
-        paths = (
+        if int(ep) < 1:
+            return self._playback_failure('Invalid episode number')
+        # Only episode-specific playback endpoints for multi-episode requests.
+        # Never use a series-level fallback to substitute a different episode.
+        paths = [
             ('POST', '/api/videos/%s/episodes/%s/playback' % (vid, ep)),
             ('GET', '/api/videos/%s/play?%s' % (
                 vid, urlencode({'ep': ep, 'page_texts': 0}))),
-            ('POST', '/api/videos/%s/playback' % vid),
-        )
-        url = ''
-        extra = {}
+        ]
+        if int(ep) == 1:
+            paths.append(('POST', '/api/videos/%s/playback' % vid))
+        url, extra = '', {}
         for method, path in paths:
             data = self._post_json(path, {}) if method == 'POST' else self._get_json(path)
+            if self._restricted_playback(data):
+                return self._playback_failure('Upstream playback restricted or preview-only')
+            if not data:
+                continue
+            for key in ('ep_num', 'episode_number'):
+                returned = data.get(key)
+                if returned is not None and str(returned).isdigit() and int(returned) != int(ep):
+                    return self._playback_failure('Upstream returned a different episode')
             url, extra = self._play_url_from(data)
-            if url and self._public_media_url(url):
-                break
-            url = ''
+            if not url:
+                # A populated response with no authorized full source is not
+                # a reason to retry another endpoint for a restricted video.
+                return self._playback_failure('No full playback source in upstream response')
+            duration = self._playlist_duration(url, extra)
+            if duration is not None and 0 < duration <= 12:
+                return self._playback_failure(
+                    'Upstream returned a short HLS playlist (%.1f seconds); full source unverified' % duration)
+            break
         if not url:
-            return {'parse': 0, 'jx': 0, 'url': ''}
+            return self._playback_failure('No episode playback source returned')
         self._cdn_headers = extra
         use_proxy = '代理' in str(flag or '')
         if use_proxy and self._valid_url(url):
@@ -870,7 +958,6 @@ class Spider(BaseSpider):
                         'header': {'User-Agent': self.UA}}
         return {'parse': 0, 'jx': 0, 'url': url,
                 'header': dict({'User-Agent': self.UA, 'Referer': self.SITE + '/'}, **extra)}
-
 
     @classmethod
     def _rewrite_hls(cls, data, origin, proxify):
@@ -918,7 +1005,8 @@ class Spider(BaseSpider):
             return {'version': self.VERSION,
                     'proxy_mode': getattr(self, '_proxy_mode', 'uninitialized'),
                     'proxy_alive': bool(getattr(self, '_http_server', None)),
-                    'last_api_error': getattr(self, '_last_error', '')}
+                    'last_api_error': getattr(self, '_last_error', ''),
+                    'last_playback_error': getattr(self, '_last_playback_error', '')}
         return {}
 
     def destroy(self):

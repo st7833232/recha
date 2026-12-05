@@ -1,0 +1,119 @@
+name: Catalog ordering diagnostic
+on:
+  push:
+    branches:
+      - diagnostics/catalog-order-20261205
+    paths:
+      - '.github/workflows/catalog-order-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install browser tools
+        run: |
+          python -m pip install playwright requests
+          python -m playwright install --with-deps chromium
+      - name: Inspect public catalog metadata
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, time, re
+          from urllib.parse import urlsplit, parse_qs, urlencode
+          from playwright.sync_api import sync_playwright
+          import requests
+
+          origin = 'https://huangguoai.com'
+          def emit(kind, **data):
+              print('CATALOG_DIAG ' + json.dumps({'kind':kind, **data}, ensure_ascii=True), flush=True)
+
+          def summarize(obj):
+              if not isinstance(obj, dict):
+                  return {}
+              data = obj.get('data', obj)
+              rows = data if isinstance(data,list) else data.get('items',data.get('list',[])) if isinstance(data,dict) else []
+              if not isinstance(rows,list):
+                  rows = []
+              ids = []
+              for row in rows[:25]:
+                  if not isinstance(row,dict):
+                      continue
+                  value = row.get('id',row.get('video_id'))
+                  if isinstance(value,(int,str)) and str(value).isdigit():
+                      ids.append(str(value))
+              return {'status':obj.get('status'), 'ids':ids,'count':len(rows),
+                      'pagination':{k:v for k,v in (data.get('pagination') or {}).items() if k in ('page','pages','size','total') and isinstance(v,(int,float))} if isinstance(data,dict) and isinstance(data.get('pagination'),dict) else {}}
+
+          def safe_path(path):
+              p = urlsplit(path)
+              if not (p.path.startswith('/api/videos') or p.path.startswith('/api/site/sorts/video')):
+                  return None
+              if re.search(r'/play|/episode|/comments|/detail|/collect|/like',p.path):
+                  return None
+              q = parse_qs(p.query)
+              allowed = ('page','size','cate_id','sort','tab','is_original','category','limit','offset')
+              return p.path + ('?' + urlencode([(k,v) for k in allowed for v in q.get(k,[]) if re.fullmatch(r'[A-Za-z0-9_-]{1,64}',v)]) if q else '')
+
+          def probe(path):
+              started = time.monotonic()
+              try:
+                  r = requests.post(origin+'/api/edge/request',json={'method':'GET','path':path,'body':'','content_type':''},headers={'Referer':origin+'/', 'User-Agent':'Mozilla/5.0','Accept':'application/json'},timeout=15)
+                  result = summarize(r.json())
+                  if path == '/api/site/sorts/video':
+                      d = r.json().get('data',{})
+                      rows = d if isinstance(d,list) else d.get('items',[]) if isinstance(d,dict) else []
+                      result['routes'] = [str(x.get('route')) for x in rows if isinstance(x,dict) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}',str(x.get('route','')))]
+                  emit('api',path=path,http=r.status_code,elapsed_ms=int((time.monotonic()-started)*1000),**result)
+              except Exception as e:
+                  emit('api_error',path=path,error=type(e).__name__)
+          for p in ['/api/site/sorts/video','/api/videos?cate_id=24&page=1&size=20','/api/videos?cate_id=24&sort=hot_window&page=1&size=20','/api/videos?cate_id=24&sort=hot_window&is_original=1&page=1&size=20','/api/videos/category/ai-duanju?page=1&size=20']:
+              probe(p)
+
+          with sync_playwright() as pw:
+              browser = pw.chromium.launch(headless=True)
+              for label, route in [('latest','/ai-duanju/'),('hot','/ai-duanju/hot/'),('original','/ai-duanju/original/')]:
+                  context = browser.new_context()
+                  page = context.new_page()
+                  page.route('**/*',lambda r: r.abort() if r.request.resource_type in ('image','media','font') else r.continue_())
+                  def capture(response):
+                      req = response.request
+                      if req.resource_type not in ('xhr','fetch'):
+                          return
+                      if urlsplit(req.url).hostname != 'huangguoai.com':
+                          return
+                      path = req.url
+                      if urlsplit(req.url).path == '/api/edge/request':
+                          try:
+                              body=req.post_data_json
+                              if not isinstance(body,dict) or body.get('method')!='GET':
+                                  return
+                              path=body.get('path','')
+                          except Exception:
+                              return
+                      path = safe_path(path)
+                      if not path:
+                          return
+                      try:
+                          emit('browser_api',selection=label,path=path,http=response.status,**summarize(response.json()))
+                      except Exception as e:
+                          emit('browser_api_error',selection=label,path=path,http=response.status,error=type(e).__name__)
+                  page.on('response',capture)
+                  try:
+                      r=page.goto(origin+route,wait_until='domcontentloaded',timeout=30000)
+                      page.wait_for_timeout(2500)
+                      def ids():
+                          hrefs=page.locator('a[href*="/video/"]').evaluate_all("(els) => els.map(e => e.getAttribute('href'))")
+                          return list(dict.fromkeys(m.group(1) for h in hrefs if h for m in [re.search(r'/video/(\d+)',h)] if m))[:40]
+                      emit('page',selection=label,http=r.status if r else None,ids=ids())
+                      page.mouse.wheel(0,2500)
+                      page.wait_for_timeout(2500)
+                      emit('page_after_scroll',selection=label,ids=ids())
+                  except Exception as e:
+                      emit('browser_error',selection=label,error=type(e).__name__)
+                  finally:
+                      context.close()
+              browser.close()
+          PY

@@ -14,6 +14,7 @@ import secrets
 import json
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit, parse_qs
@@ -177,7 +178,7 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-12-05-v6-catalog-diagnostics'
+    VERSION = '2026-12-05-v7-ios-base64-cover'
     # The site's JSON category endpoint ignores sort/year/finished parameters.
     # Alternative filters operate over a disclosed, bounded recent-content window.
     FILTER_SCAN_PAGES = 12
@@ -185,10 +186,10 @@ class Spider(BaseSpider):
     _HLS_TAG_URI = re.compile(r'(URI\s*=\s*)(["\'])(.*?)(\2)', re.I)
 
     def getName(self):
-        return '黃果短劇（雙平台 v4）'
+        return '黃果短劇（雙平台 v5）'
 
     def init(self, extend=''):
-        # `proxy_mode`: auto = Android native CatVod proxy, iOS independent loopback.
+        # `proxy_mode`: auto = Android native CatVod proxy, iOS Base64 cover + loopback HLS.
         # Explicit `{"proxy_mode":"android"}` or `{"proxy_mode":"self"}` is supported
         # for shells that misreport the platform. No other files need changing.
         opts = {}
@@ -239,12 +240,7 @@ class Spider(BaseSpider):
         return False
 
     def _local_server_url(self):
-        """Create a loopback HTTP server on the first poster request.
-
-        This avoids Android's `9978` getProxyUrl entirely for thumbnails and HLS.
-        WebHTV iOS only rewrites Android proxy URLs on playback, not in `vod_pic`.
-        Only allowed upstream CDN hosts can be fetched; the listener binds to loopback.
-        """
+        """Create a loopback HTTP server on the first proxy request."""
         self._ready()
         with self._lock:
             if getattr(self, '_http_server', None):
@@ -258,7 +254,6 @@ class Spider(BaseSpider):
                 protocol_version = 'HTTP/1.1'
 
                 def log_message(self, format, *args):
-                    # Never log CDN signed URLs or the loopback access token.
                     pass
 
                 def do_HEAD(self):
@@ -320,10 +315,6 @@ class Spider(BaseSpider):
             'hg_action': action, 'hg_url': upstream})
 
     def _proxy_url(self, action, upstream):
-        # Avoid starting a Python HTTP listener in Android (Chaquopy): the
-        # Android shell already has a CatVod localProxy service and owns its
-        # lifecycle. On iOS, WebHTV's Android-compat service only serves playback
-        # URLs, so images must use an independent loopback server.
         if getattr(self, '_proxy_mode', 'self') == 'android':
             native = self._native_proxy_url(action, upstream)
             if native:
@@ -333,6 +324,69 @@ class Spider(BaseSpider):
             return base + '/hg?' + urlencode({
                 'token': self._server_token, 'hg_action': action, 'hg_url': upstream})
         return ''
+
+    def _fetch_base64_pic(self, url):
+        """Download, AES-decrypt, and encode thumbnail as Base64 data URI for iOS."""
+        if not url or not str(url).startswith('https://') or str(url).startswith('data:image/'):
+            return url
+        if not self._valid_url(url, image=True):
+            return url
+        with self._lock:
+            cached = self._img_cache.get(url)
+        if cached:
+            self._cover_event('cache_hit')
+            mime = _image_kind(cached) or 'image/jpeg'
+            return f'data:{mime};base64,' + base64.b64encode(cached).decode('ascii')
+
+        self._cover_event('base64_image_request')
+        request_url = url
+        headers = {'User-Agent': self.UA, 'Accept': '*/*', 'Referer': self.SITE + '/'}
+        try:
+            for _ in range(4):
+                resp = requests.get(url, headers=headers, allow_redirects=False, timeout=10)
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    break
+                target = urljoin(url, resp.headers.get('Location') or '')
+                if target == url or not self._valid_url(target, image=True):
+                    return ''
+                url = target
+            else:
+                return ''
+            resp.raise_for_status()
+            body = resp.content
+            if len(body) > 6 * 1024 * 1024:
+                self._cover_event('cover_too_large')
+                return ''
+            decoded = _decode_image(body)
+            if not decoded:
+                self._cover_event('decode_failed')
+                return ''
+            with self._lock:
+                if len(self._img_cache) >= 300:
+                    self._img_cache.pop(next(iter(self._img_cache)))
+                self._img_cache[request_url] = decoded
+            self._cover_event('decode_ok')
+            mime = _image_kind(decoded) or 'image/jpeg'
+            return f'data:{mime};base64,' + base64.b64encode(decoded).decode('ascii')
+        except (requests.RequestException, ValueError, TypeError):
+            self._cover_event('upstream_error')
+            return ''
+
+    def _batch_convert_pics(self, items):
+        """Concurrently convert `vod_pic` entries to Base64 data URIs on iOS."""
+        if not items or getattr(self, '_proxy_mode', 'self') == 'android':
+            return items
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = {
+                pool.submit(self._fetch_base64_pic, item.get('vod_pic', '')): item
+                for item in items if item.get('vod_pic', '').startswith('https://')
+            }
+            for future, item in futures.items():
+                try:
+                    item['vod_pic'] = future.result(timeout=12)
+                except Exception:
+                    item['vod_pic'] = ''
+        return items
 
     def _proxy_fetch(self, action, url, range_header=''):
         """Response as (status, mime, bytes, extra HTTP headers)."""
@@ -375,7 +429,7 @@ class Spider(BaseSpider):
                     self._cover_event('decode_failed')
                     return 502, 'text/plain', b'image decrypt failed', {}
                 with self._lock:
-                    if len(self._img_cache) >= 40:
+                    if len(self._img_cache) >= 300:
                         self._img_cache.pop(next(iter(self._img_cache)))
                     self._img_cache[request_url] = decoded
                 self._cover_event('decode_ok')
@@ -393,7 +447,6 @@ class Spider(BaseSpider):
                         extra[field] = resp.headers[field]
             return resp.status_code, content_type, body, extra
         except (requests.RequestException, ValueError, TypeError):
-            # Avoid leaking signed tokens in URLs to UI logs.
             if action == 'image':
                 self._cover_event('upstream_error')
             return 502, 'text/plain', b'upstream request failed', {}
@@ -434,8 +487,6 @@ class Spider(BaseSpider):
                     'body': base64.b64encode(payload).decode('ascii') if payload else '',
                     'content_type': 'application/json' if method == 'POST' else ''}
         errors = []
-        # Edge gateway is the documented API contract. Direct request is a
-        # compatibility fallback for deployments exposing the actual endpoint.
         for edge in (True, False):
             try:
                 headers = dict(self.headers)
@@ -477,8 +528,6 @@ class Spider(BaseSpider):
 
     @staticmethod
     def _public_media_url(url):
-        # Direct player URLs need not belong to our proxy allowlist. The
-        # upstream may rotate CDN domains without updating the script.
         try:
             p = urlparse(url)
             host = (p.hostname or '').lower()
@@ -521,10 +570,7 @@ class Spider(BaseSpider):
                 return candidate, headers
         return '', headers
 
-
     def homeContent(self, filter=False):
-        # The previous controls represented a local recent-content sample, not
-        # verified site navigation. Do not advertise unsupported filters.
         return {
             'class': [{'type_id': slug, 'type_name': name}
                       for name, slug in self.CATEGORIES],
@@ -555,8 +601,6 @@ class Spider(BaseSpider):
             if saved and now - saved['at'] < self.FILTER_CACHE_SECONDS:
                 return {k: list(v) for k, v in saved['values'].items()}
 
-        # One page per channel, not a 12-page crawl just to render filter UI.
-        # Labels are observed tags, not an invented or exhaustive tag taxonomy.
         counts = {}
         all_tags = Counter()
         for _, slug in self.CATEGORIES:
@@ -571,8 +615,6 @@ class Spider(BaseSpider):
             all_tags.update(count)
         counts['all'] = all_tags
 
-        # Fallback labels are verified examples from the public API schema,
-        # and keep the control usable even when discovery requests fail.
         fallback = ['現代', '都市', '大男主', '熟女', '綠帽']
         options = {}
         for _, slug in self.CATEGORIES:
@@ -585,7 +627,6 @@ class Spider(BaseSpider):
 
     @staticmethod
     def _flag(value):
-        """Unknown values remain unknown: never treat a missing flag as False."""
         if isinstance(value, bool):
             return value
         if value in (0, 1):
@@ -613,7 +654,6 @@ class Spider(BaseSpider):
         return '/api/videos/category/%s?%s' % (tid, params)
 
     def _recent_catalog(self, tid):
-        """A stable, bounded sample; do not pretend it covers the whole site."""
         self._ready()
         now = time.monotonic()
         with self._lock:
@@ -628,7 +668,7 @@ class Spider(BaseSpider):
             data = self._get_json(self._catalog_path(tid, source_page))
             entries = data.get('items') if isinstance(data, dict) else None
             if not isinstance(entries, list):
-                break  # transient API failure; do not cache a false empty catalog
+                break
             scanned += 1
             for item in entries:
                 if not isinstance(item, dict) or item.get('id') is None:
@@ -652,7 +692,6 @@ class Spider(BaseSpider):
                     'at': time.monotonic(), 'items': all_items,
                     'scanned': scanned, 'complete': complete,
                 }
-                # A bounded cache per source keeps memory use low on mobile.
                 if len(self._filter_cache) > len(self.CATEGORIES):
                     self._filter_cache.pop(next(iter(self._filter_cache)))
         return all_items, scanned, complete
@@ -663,13 +702,17 @@ class Spider(BaseSpider):
             self._cover_diagnostics[name] += 1
 
     def _cover_url(self, value):
-        # Diagnostics only: keep existing URL and proxy behaviour unchanged.
         if not isinstance(value, str) or not value:
             self._cover_event('missing_cover')
             return ''
         if not self._valid_url(value, image=True):
             self._cover_event('not_in_image_allowlist')
             return value if value.startswith('https://') else ''
+        # On iOS (self mode), return raw URL first so _batch_convert_pics can
+        # download, AES-decrypt, and convert it to a Base64 data URI.
+        if getattr(self, '_proxy_mode', 'self') != 'android':
+            self._cover_event('base64_queued')
+            return value
         proxy = self._proxy_url('image', value)
         self._cover_event('proxy_url_created' if proxy else 'proxy_url_missing')
         return proxy or ''
@@ -690,8 +733,10 @@ class Spider(BaseSpider):
         if not isinstance(data, dict):
             data = {}
         p = data.get('pagination') or {}
-        return {'list': [self._video_item(x) for x in (data.get('items') or [])
-                         if isinstance(x, dict) and x.get('id')],
+        items = [self._video_item(x) for x in (data.get('items') or [])
+                 if isinstance(x, dict) and x.get('id')]
+        self._batch_convert_pics(items)
+        return {'list': items,
                 'page': int(p.get('page') or 1),
                 'pagecount': int(p.get('pages') or 1),
                 'limit': int(p.get('size') or 20),
@@ -707,8 +752,6 @@ class Spider(BaseSpider):
             page = max(1, int(pg or 1))
         except (ValueError, TypeError):
             page = 1
-        # Ignore stale saved local filter values. Only verified upstream
-        # pagination is supported until site navigation can be validated.
         return self._list(self._get_json(self._catalog_path(tid, page)))
 
     def searchContent(self, key, quick=False, pg='1'):
@@ -736,7 +779,6 @@ class Spider(BaseSpider):
         if not eps and item.get('video_url'):
             eps = [1]
         one = '#'.join('第%d集$%s:%d' % (ep, vid, ep) for ep in sorted(set(eps)))
-        # Direct and proxy are deliberately separate lines for renderer compatibility.
         can_proxy = bool(self._proxy_url('hls', 'https://yd-hls.hzjvlo.cn/test.m3u8'))
         detail = self._video_item(item)
         detail.update({
@@ -747,15 +789,15 @@ class Spider(BaseSpider):
             'vod_play_from': '黃果直連' + ('$$$黃果代理' if can_proxy else ''),
             'vod_play_url': one + ('$$$' + one if can_proxy else ''),
         })
-        return {'list': [detail]}
+        items = [detail]
+        self._batch_convert_pics(items)
+        return {'list': items}
 
     def playerContent(self, flag, pid, vipFlags=None):
         value = str(pid or '')
         if not re.fullmatch(r'[0-9]+:[0-9]+', value):
             return {'parse': 0, 'jx': 0, 'url': ''}
         vid, ep = value.split(':', 1)
-        # The public player endpoint differs between site generations.
-        # Refetch per play; HLS auth_key expires, so no URL cache.
         paths = (
             ('POST', '/api/videos/%s/episodes/%s/playback' % (vid, ep)),
             ('GET', '/api/videos/%s/play?%s' % (
@@ -782,11 +824,8 @@ class Spider(BaseSpider):
         return {'parse': 0, 'jx': 0, 'url': url,
                 'header': dict({'User-Agent': self.UA, 'Referer': self.SITE + '/'}, **extra)}
 
-
     @classmethod
     def _rewrite_hls(cls, data, origin, proxify):
-        # Handles master playlists, media playlists, key URI and EXT-X-MAP.
-        # No decryption of HLS content by the Python spider is necessary.
         lines = []
         for line in data.decode('utf-8-sig', errors='replace').splitlines():
             stripped = line.strip()

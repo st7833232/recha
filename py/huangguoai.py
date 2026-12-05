@@ -177,7 +177,7 @@ class Spider(BaseSpider):
         ('AI 換臉', 'ai-huanlian'),
         ('AI 魔改', 'ai-mogai'),
     )
-    VERSION = '2026-12-05-v7-playback-validation'
+    VERSION = '2026-12-05-v8-catalog-diagnostics'
     # The site's JSON category endpoint ignores sort/year/finished parameters.
     # Alternative filters operate over a disclosed, bounded recent-content window.
     FILTER_SCAN_PAGES = 12
@@ -211,6 +211,8 @@ class Spider(BaseSpider):
         self._proxy_mode = mode
         self._last_error = ''
         self._last_playback_error = ''
+        self._last_image_error = ''
+        self._last_filter_error = ''
         self._cdn_headers = {}
         self.headers = {'User-Agent': self.UA, 'Accept': 'application/json',
                         'Referer': self.SITE + '/'}
@@ -339,6 +341,8 @@ class Spider(BaseSpider):
         if action not in ('image', 'hls', 'asset'):
             return 400, 'text/plain', b'unknown action', {}
         if not self._valid_url(url, image=(action == 'image')):
+            if action == 'image':
+                self._last_image_error = 'Image URL outside allowed scope'
             return 403, 'text/plain', b'blocked URL', {}
         if action == 'image':
             with self._lock:
@@ -366,9 +370,11 @@ class Spider(BaseSpider):
             body = resp.content
             if action == 'image':
                 if len(body) > 6 * 1024 * 1024:
+                    self._last_image_error = 'Image response exceeds size limit'
                     return 413, 'text/plain', b'cover too large', {}
                 decoded = _decode_image(body)
                 if not decoded:
+                    self._last_image_error = 'Image decoding failed'
                     return 502, 'text/plain', b'image decrypt failed', {}
                 with self._lock:
                     if len(self._img_cache) >= 40:
@@ -387,7 +393,9 @@ class Spider(BaseSpider):
                     if resp.headers.get(field):
                         extra[field] = resp.headers[field]
             return resp.status_code, content_type, body, extra
-        except (requests.RequestException, ValueError, TypeError):
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            if action == 'image':
+                self._last_image_error = 'Image request failed: ' + type(exc).__name__
             # Avoid leaking signed tokens in URLs to UI logs.
             return 502, 'text/plain', b'upstream request failed', {}
 
@@ -583,40 +591,17 @@ class Spider(BaseSpider):
         return {'parse': 0, 'jx': 0, 'url': '', 'msg': reason}
 
     def homeContent(self, filter=False):
-        """CatVod/TVBox filters, shared by Android and WebHTV iOS."""
-        year_now = datetime.now().year
-        common = [
-            {'key': 'sort', 'name': '排序', 'value': [
-                {'n': '最新', 'v': 'latest'},
-                {'n': '最熱（近期）', 'v': 'hot'},
-                {'n': '評分最高（近期）', 'v': 'score'}]},
-            {'key': 'year', 'name': '年份', 'value':
-                [{'n': '全部', 'v': 'all'}] +
-                [{'n': str(y), 'v': str(y)}
-                 for y in range(year_now, max(2020, year_now - 6), -1)]},
-            {'key': 'finished', 'name': '是否完結', 'value': [
-                {'n': '全部', 'v': 'all'},
-                {'n': '已完結', 'v': 'yes'},
-                {'n': '連載中', 'v': 'no'}]},
-            {'key': 'original', 'name': '是否原創', 'value': [
-                {'n': '全部', 'v': 'all'},
-                {'n': '黃果原創', 'v': 'yes'},
-                {'n': '非原創', 'v': 'no'}]},
-        ]
-        # The public catalog exposes tags per video, but no server-side tag
-        # predicate. Discover real recent labels once per cache window, with a
-        # documented fallback when the catalog is temporarily unreachable.
-        tag_options = self._tag_filter_options()
+        """Expose only verified upstream catalog behavior.
+
+        Other website sort modes need a verified API contract. Do not
+        misrepresent a bounded local sample as an official filter.
+        """
         return {
             'class': [{'type_id': slug, 'type_name': name}
                       for name, slug in self.CATEGORIES],
-            'filters': {
-                slug: common + [{'key': 'tag', 'name': '題材標籤（近期）',
-                                  'value': [{'n': '全部', 'v': 'all'}] +
-                                           [{'n': tag, 'v': tag}
-                                            for tag in tag_options.get(slug, [])]}]
-                for _, slug in self.CATEGORIES
-            },
+            'filters': {slug: [{'key': 'sort', 'name': '排序', 'value': [
+                {'n': '最近更新', 'v': 'latest'}]}]
+                for _, slug in self.CATEGORIES},
         }
 
     @staticmethod
@@ -751,7 +736,10 @@ class Spider(BaseSpider):
         # IMPORTANT: upstream URL yields AES ciphertext, not a displayable JPEG.
         # Our own loopback server can answer before a video starts playing.
         # Fail closed instead of showing encrypted bytes as a broken JPEG.
-        return self._proxy_url('image', value) or '' 
+        result = self._proxy_url('image', value)
+        if not result:
+            self._last_image_error = 'Image proxy unavailable'
+        return result or ''
 
     def _video_item(self, item):
         n = int(item.get('episode_count') or 0)
@@ -780,93 +768,32 @@ class Spider(BaseSpider):
         return self._list(self._get_json('/api/videos?page=1&size=20'))
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
+        self._ready()
+        self._last_filter_error = ''
         if tid not in {slug for _, slug in self.CATEGORIES}:
             return self._list({})
         try:
             page = max(1, int(pg or 1))
         except (ValueError, TypeError):
             page = 1
+        selected = {}
         if isinstance(extend, dict):
-            selected = dict(extend)
+            selected.update(extend)
         elif isinstance(extend, str):
             try:
                 obj = json.loads(extend)
-                selected = obj if isinstance(obj, dict) else {}
+                if isinstance(obj, dict):
+                    selected.update(obj)
             except (ValueError, TypeError):
-                selected = {}
-        else:
-            selected = {}
+                pass
         if isinstance(filter, dict):
             for key, value in filter.items():
                 selected.setdefault(key, value)
-        sort = str(selected.get('sort') or 'latest').strip().lower()
-        year = str(selected.get('year') or 'all').strip()
-        finished = str(selected.get('finished') or 'all').strip().lower()
-        original = str(selected.get('original') or 'all').strip().lower()
-        tag = str(selected.get('tag') or 'all').strip()
-        if sort not in ('latest', 'hot', 'score'):
-            sort = 'latest'
-        if not (year == 'all' or (len(year) == 4 and year.isdigit())):
-            year = 'all'
-        if finished not in ('all', 'yes', 'no'):
-            finished = 'all'
-        if original not in ('all', 'yes', 'no'):
-            original = 'all'
-        if not tag or len(tag) > 36 or any(ord(ch) < 32 for ch in tag):
-            tag = 'all'
-
-        # Default listing uses upstream pagination: no unnecessary extra requests.
-        if (sort == 'latest' and year == 'all' and
-                finished == 'all' and original == 'all' and tag == 'all'):
-            return self._list(self._get_json(self._catalog_path(tid, page)))
-
-        # The API ignores query-string sort/filter parameters. We really filter
-        # metadata, across a cached window of recent source pages, instead of
-        # sending unsupported parameters that silently return unfiltered data.
-        items, scanned, complete = self._recent_catalog(tid)
-        filtered = []
-        for item in items:
-            if year != 'all' and str(item.get('created_at') or '')[:4] != year:
-                continue
-            if finished != 'all':
-                actual = self._flag(item.get('is_finished'))
-                if actual is None or actual != (finished == 'yes'):
-                    continue
-            if original != 'all':
-                actual = self._flag(item.get('is_original'))
-                if actual is None or actual != (original == 'yes'):
-                    continue
-            if tag != 'all' and tag not in self._clean_tags(item):
-                continue
-            filtered.append(item)
-
-        if sort == 'hot':
-            filtered.sort(key=lambda item: (
-                self._metric(item, 'hot'),
-                str(item.get('created_at') or ''),
-                self._metric(item, 'score')), reverse=True)
-        elif sort == 'score':
-            filtered.sort(key=lambda item: (
-                self._metric(item, 'score'),
-                self._metric(item, 'hot'),
-                str(item.get('created_at') or '')), reverse=True)
-        else:
-            filtered.sort(key=lambda item: str(item.get('created_at') or ''),
-                          reverse=True)
-
-        size = 20
-        start = (page - 1) * size
-        result = {
-            'list': [self._video_item(item) for item in filtered[start:start + size]],
-            'page': page,
-            'pagecount': max(1, (len(filtered) + size - 1) // size),
-            'limit': size,
-            'total': len(filtered),
-            # Diagnostic fields: these counts cover the sampled window only.
-            'filter_scope': 'all' if complete else 'recent',
-            'filter_scanned_pages': scanned,
-        }
-        return result
+        if any(str(value or '').lower() not in ('', 'all', 'latest')
+               for key, value in selected.items()
+               if key in ('sort', 'year', 'finished', 'original', 'tag')):
+            self._last_filter_error = 'Unsupported cached filter; using upstream default'
+        return self._list(self._get_json(self._catalog_path(tid, page)))
 
     def searchContent(self, key, quick=False, pg='1'):
         if not str(key or '').strip():
@@ -1006,7 +933,9 @@ class Spider(BaseSpider):
                     'proxy_mode': getattr(self, '_proxy_mode', 'uninitialized'),
                     'proxy_alive': bool(getattr(self, '_http_server', None)),
                     'last_api_error': getattr(self, '_last_error', ''),
-                    'last_playback_error': getattr(self, '_last_playback_error', '')}
+                    'last_playback_error': getattr(self, '_last_playback_error', ''),
+                    'last_image_error': getattr(self, '_last_image_error', ''),
+                    'last_filter_error': getattr(self, '_last_filter_error', '')}
         return {}
 
     def destroy(self):

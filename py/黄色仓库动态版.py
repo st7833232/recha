@@ -275,6 +275,13 @@ class Spider(BaseSpider):
     # ===== 详情 =====
     def detailContent(self, ids):
         vid = str(ids[0] if isinstance(ids, list) else ids)
+        if self._is_query_result_id(vid):
+            detail = dict(getattr(self, '_search_metadata', {}).get(vid, {}))
+            detail.update(vod_id=vid, vod_play_from='在线播放', vod_play_url='线路1$' + vid)
+            detail.setdefault('vod_name', '搜索结果')
+            detail.setdefault('vod_pic', '')
+            detail.setdefault('vod_content', '')
+            return {'list': [detail]}
         detail = self._fetch_detail(vid)
         if not detail:
             detail = {'vod_id': vid, 'vod_name': f'视频_{vid}', 'vod_pic': '',
@@ -357,6 +364,8 @@ class Spider(BaseSpider):
     # ===== 播放器 =====
     def playerContent(self, flag, id, vipFlags=None):
         self._log(f'playerContent: id={id[:120] if len(id) > 120 else id}')
+        if self._is_query_result_id(id):
+            return {'parse': 1, 'url': id, 'header': {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://hsck4.26img.com/'}}
         if '.m3u8' in id or '.mp4' in id:
             return {'parse': 0, 'url': id, 'header': {'User-Agent': 'Mozilla/5.0', 'Referer': self.host}}
 
@@ -472,6 +481,37 @@ class Spider(BaseSpider):
         return None
 
     # ===== 搜索 =====
+    @staticmethod
+    def _query_result_url(value, origin):
+        """Preserve an opaque same-origin query-based result link as its ID."""
+        try:
+            target = urlparse(urljoin(origin, value))
+            expected = urlparse(origin)
+            if (target.scheme not in ('http', 'https')
+                    or (target.scheme, target.netloc) != (expected.scheme, expected.netloc)
+                    or target.username or target.password
+                    or target.path != '/view' or not target.query
+                    or target.fragment or '$' in target.geturl()):
+                return ''
+            return target.geturl()
+        except (TypeError, ValueError):
+            return ''
+
+    @classmethod
+    def _is_query_result_id(cls, value):
+        return bool(cls._query_result_url(value, 'https://hsck4.26img.com/')
+                    and value.startswith('https://hsck4.26img.com/'))
+
+    def _remember_search_items(self, items):
+        cache = getattr(self, '_search_metadata', None)
+        if cache is None:
+            cache = self._search_metadata = {}
+        for item in items:
+            if self._is_query_result_id(item['vod_id']):
+                cache[item['vod_id']] = dict(item)
+        while len(cache) > 300:
+            cache.pop(next(iter(cache)))
+
     def _parse_search_list(self, html, base_url):
         from html.parser import HTMLParser
 
@@ -528,9 +568,11 @@ class Spider(BaseSpider):
                 if target.netloc != urlparse(base_url).netloc:
                     continue
                 match = re.match(r'^/(?:v5|vodplay|voddetail)/(\d+)(?=[./-]|$)', target.path)
-                if not match or not title:
+                if not title:
                     continue
-                vid = match.group(1)
+                vid = match.group(1) if match else self._query_result_url(href, base_url)
+                if not vid:
+                    continue
                 if vid in seen:
                     break
                 pic = anchor.get('data-original') or ''
@@ -598,6 +640,7 @@ class Spider(BaseSpider):
                     found, items = self._parse_search_list(response.text, response.url)
                     items = self._matching_search_items(items, key)
                     if items:
+                        self._remember_search_items(items)
                         result.update(list=items, limit=len(items), total=len(items))
                         return result
                     if found:

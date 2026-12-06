@@ -109,5 +109,33 @@ class ParserFixtureTests(TestCase):
         matches = self.spider._matching_search_items(items, "sample123")
         self.assertEqual([v["vod_id"] for v in matches], ["1"])
 
+    def test_query_style_links_are_preserved_and_deduplicated(self):
+        html = ('<ul class="stui-vodlist clearfix">'
+                '<li><a href="/view?id=123&amp;mode=2" title="Sample 123" data-original="/sample.jpg"></a>'
+                '<h4><a href="/view?id=123&amp;mode=2" title="Sample 123">Sample 123</a></h4></li>'
+                '<li><a href="/view?id=124" title="Another"></a></li>'
+                '<li><a href="https://external.invalid/view?id=125" title="Sample 123"></a></li>'
+                '<li><a href="/view" title="Sample 123"></a></li></ul>')
+        found, items = self.spider._parse_search_list(html, self.spider.host)
+        self.assertTrue(found)
+        self.assertEqual([v["vod_id"] for v in items],
+                         [self.spider.host + "/view?id=123&mode=2", self.spider.host + "/view?id=124"])
+        self.assertEqual(len(self.spider._matching_search_items(items, "sample123")), 1)
+
+    def test_opaque_identifier_detail_does_not_rewrite_url(self):
+        link = "https://hsck4.26img.com/view?id=123&mode=2"
+        self.spider._remember_search_items([item(link, "Sample 123")])
+        self.spider._fetch_detail = Mock()
+        answer = self.spider.detailContent([link])["list"][0]
+        self.assertEqual(answer["vod_id"], link)
+        self.assertEqual(answer["vod_name"], "Sample 123")
+        self.assertTrue(answer["vod_play_url"].endswith(link))
+        self.spider._fetch_detail.assert_not_called()
+
+    def test_query_identifier_rejects_untrusted_origin(self):
+        self.assertFalse(self.spider._is_query_result_id("https://external.invalid/view?id=123"))
+        self.assertFalse(self.spider._is_query_result_id("https://hsck4.26img.com/view"))
+        self.assertFalse(self.spider._is_query_result_id("https://hsck4.26img.com/view?id=123#fragment"))
+
 if __name__ == "__main__":
     main()

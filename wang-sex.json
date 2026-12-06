@@ -107,6 +107,15 @@
 		"searchable": 1,
 		"quickSearch": 1
 	},	
+	{
+		"key": "Hanime1",
+		"name": "✨Hanime1✨",
+		"type": 3,
+		"api": "./py/hanime1.py",
+		"searchable": 1,
+		"quickSearch": 1,
+		"filterable": 1
+	},
     {
 		"key": "推特APP",
 		"name": "✨推特APP✨",

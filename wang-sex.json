@@ -111,7 +111,7 @@
 		"key": "Hanime1",
 		"name": "✨Hanime1✨",
 		"type": 3,
-		"api": "./py/hanime1.py",
+		"api": "./py/hanime1_v2.py",
 		"searchable": 1,
 		"quickSearch": 1,
 		"filterable": 1

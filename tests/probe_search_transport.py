@@ -41,6 +41,99 @@ def check(origin):
     except requests.RequestException as exc:
         emit(host=host, error=type(exc).__name__)
 
+def inspect_structure(html, base_url):
+    from html.parser import HTMLParser
+    from collections import Counter
+    import re
+    from urllib.parse import urljoin
+
+    class Structure(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.stack = []
+            self.all_links = Counter()
+            self.list_links = Counter()
+            self.list_attributes = Counter()
+            self.list_tags = Counter()
+            self.detail_links = 0
+            self.titled_links = 0
+
+        @staticmethod
+        def shape(href):
+            if not href:
+                return "empty"
+            if href.startswith("#"):
+                return "fragment"
+            if href.lower().startswith("javascript:"):
+                return "javascript"
+            try:
+                target = urlsplit(urljoin(base_url, href))
+                if target.netloc != urlsplit(base_url).netloc:
+                    return "external"
+                # Keep only structural path tokens, replacing IDs and arbitrary slugs.
+                segments = []
+                for token in target.path.split("/"):
+                    if not token:
+                        continue
+                    if re.fullmatch(r"[a-zA-Z][a-zA-Z_-]{0,18}\d{0,2}", token):
+                        segments.append(token)
+                    else:
+                        suffix = ".html" if token.endswith(".html") else ""
+                        pattern = re.sub(r"\d+", "{n}", token.removesuffix(".html"))
+                        if re.fullmatch(r"(?:\{n\}|[-_.])+", pattern):
+                            segments.append(pattern + suffix)
+                        else:
+                            segments.append("{value}" + suffix)
+                return "/" + "/".join(segments) + ("?query" if target.query else "")
+            except ValueError:
+                return "invalid"
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            scope = {"stui-vodlist", "clearfix"} <= set((attrs.get("class") or "").split())
+            inside = scope or any(active for _, active in self.stack)
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                           "link", "meta", "param", "source", "track", "wbr"}:
+                self.stack.append((tag, scope))
+            if inside:
+                self.list_tags[tag] += 1
+                for key in attrs:
+                    if key in {"href", "title", "alt", "src", "onclick", "data-id",
+                               "data-original", "data-src", "data-url", "data-href"}:
+                        self.list_attributes[tag + ":" + key] += 1
+            if tag != "a":
+                return
+            href = attrs.get("href") or ""
+            shape = self.shape(href)
+            self.all_links[shape] += 1
+            if inside:
+                self.list_links[shape + (" [title]" if attrs.get("title") else "")] += 1
+            if any(part in href for part in ("/voddetail/", "/vodplay/", "/v5/")):
+                self.detail_links += 1
+                self.titled_links += bool(attrs.get("title"))
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+            self.handle_endtag(tag)
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+
+    parser = Structure()
+    parser.feed(html)
+    parser.close()
+    return {
+        "detail_links": parser.detail_links,
+        "titled_links": parser.titled_links,
+        "all_link_shapes": dict(parser.all_links.most_common(20)),
+        "list_link_shapes": dict(parser.list_links.most_common(20)),
+        "list_attribute_counts": dict(parser.list_attributes.most_common(20)),
+        "list_tag_counts": dict(parser.list_tags.most_common(12)),
+    }
+
 def probe_search(key="webhtv-diagnostic-7f9d24a", primary_only=False):
     # Compare the reported query to an artificial no-match control.
     # Record only transport and parser metadata, never response bodies or titles.
@@ -89,23 +182,7 @@ def probe_search(key="webhtv-diagnostic-7f9d24a", primary_only=False):
                         metadata["parser_state"] = "list_scope" if found else "no_list_scope"
                         metadata["parsed_count"] = len(items)
                         metadata["matching_count"] = len(spider._matching_search_items(items, key))
-                        from html.parser import HTMLParser
-                        class Structure(HTMLParser):
-                            def __init__(self):
-                                super().__init__()
-                                self.detail_links = 0
-                                self.titled_links = 0
-                            def handle_starttag(self, tag, attrs):
-                                if tag != "a": return
-                                attrs = dict(attrs)
-                                href = attrs.get("href") or ""
-                                if any(part in href for part in ("/voddetail/", "/vodplay/", "/v5/")):
-                                    self.detail_links += 1
-                                    self.titled_links += bool(attrs.get("title"))
-                        structure = Structure()
-                        structure.feed(html)
-                        metadata["detail_links"] = structure.detail_links
-                        metadata["titled_links"] = structure.titled_links
+                        metadata.update(inspect_structure(html, response.url))
                     emit(**metadata)
         except requests.RequestException as exc:
             emit(probe=name, error=type(exc).__name__)

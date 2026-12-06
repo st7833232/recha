@@ -60,5 +60,32 @@ class FilterContract(unittest.TestCase):
         finally:
             s._session.close()
 
+    def test_missing_metadata_is_not_a_negative_match(self):
+        s = m.Spider()
+        s.tags = {'A':'Alpha'}
+        html = '<div class="content-padding-new"><div class="horizontal-card"><a href="/watch?v=1"><img src="https://example.invalid/a.jpg"><div class="title">Item</div></a></div></div>'
+        s._get = lambda *args: m.DOM(html).root
+        s._detail = lambda vid: (set(), {})
+        try:
+            with self.assertRaisesRegex(m.FilterVerificationError, r'unverified=1'):
+                s.categoryContent('all','1',False,{'tag_1':'A'})
+            s._detail = lambda vid: ({'Beta'}, {})
+            self.assertEqual(s.categoryContent('all','1',False,{'tag_1':'A'})['list'], [])
+        finally:
+            s._session.close()
+
+    def test_detail_request_error_is_explicit(self):
+        s = m.Spider()
+        html = '<div class="content-padding-new"><div class="horizontal-card"><a href="/watch?v=1"><img src="https://example.invalid/a.jpg"><div class="title">Item</div></a></div></div>'
+        s._get = lambda *args: m.DOM(html).root
+        def unavailable(vid):
+            raise m.requests.Timeout()
+        s._detail = unavailable
+        try:
+            with self.assertRaisesRegex(m.FilterVerificationError, r'candidates=1; unverified=1'):
+                s.categoryContent('all','1',False,{'tag_1':'A'})
+        finally:
+            s._session.close()
+
 if __name__ == '__main__':
     unittest.main()

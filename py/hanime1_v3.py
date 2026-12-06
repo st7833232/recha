@@ -23,6 +23,9 @@ FALLBACK_GENRES = {"裏番":"裏番","泡麵番":"泡麵番","Motion Anime":"Mot
 FALLBACK_SORTS = {"最新上市":"最新上市","最新上傳":"最新上傳","本日排行":"本日排行","本週排行":"本週排行","本月排行":"本月排行","觀看次數":"觀看次數","讚好比例":"讚好比例","他們在看":"他們在看","時長最長":"時長最長"}
 FALLBACK_TAGS = {"無碼":"無碼","AI解碼":"AI解碼","中文字幕":"中文字幕","中文配音":"中文配音","同人作品":"同人作品","斷面圖":"斷面圖","ASMR":"ASMR","1080p":"1080P","60FPS":"60FPS"}
 
+class FilterVerificationError(RuntimeError):
+    """The catalog returned candidates but their filter metadata could not be verified."""
+
 def normalize_tag(value):
     value = unicodedata.normalize('NFKC', str(value or '')).strip().lstrip('#').strip()
     return re.sub(r'\s*\([\d,.]+\)\s*$', '', value).strip().casefold()
@@ -157,7 +160,7 @@ class Spider(BaseSpider):
         self._session = requests.Session()
         self._session.headers.update({'User-Agent': 'WebHTV-TVBox/1.0 (Python requests)', 'Accept': 'text/html,application/xhtml+xml'})
         self._session_lock = RLock()
-    def getName(self): return 'Hanime1 (filters-r1)'
+    def getName(self): return 'Hanime1 (filters-r2)'
     def init(self, extend=''): pass
     def _get(self, path, params=()):
         url=urljoin(self.BASE,path)
@@ -180,7 +183,7 @@ class Spider(BaseSpider):
             body = r.text[:20000]
             code = re.search(r'(?i)\berror\s*(?:code\s*)?(10\d{2})\b', body)
             if code: suffix += '; error-code=' + code.group(1)
-            raise requests.HTTPError('Hanime1 filters-r1: ' + reason + suffix + '; endpoint=' + path, response=r)
+            raise requests.HTTPError('Hanime1 filters-r2: ' + reason + suffix + '; endpoint=' + path, response=r)
         r.raise_for_status()
         if urlsplit(r.url).hostname != urlsplit(self.BASE).hostname: raise ValueError('unexpected redirect')
         return DOM(r.text).root
@@ -219,9 +222,23 @@ class Spider(BaseSpider):
             def matches(item):
                 try:
                     available = {normalize_tag(t) for t in self._detail(item['vod_id'])[0]}
+                    available.discard('')
+                    if not available:
+                        return None
                     return all(bool(aliases & available) for aliases in wanted)
-                except (requests.RequestException,ValueError): return False
-            with ThreadPoolExecutor(max_workers=4) as ex: items=[i for i,ok in zip(items,ex.map(matches,items)) if ok]
+                except (requests.RequestException, ValueError):
+                    return None
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                verdicts = list(ex.map(matches, items))
+            unknown = sum(verdict is None for verdict in verdicts)
+            # Never equate a failed metadata lookup with a negative AND match.
+            # Refuse an unverifiable page instead of returning misleading empty results.
+            if unknown:
+                raise FilterVerificationError(
+                    'filters-r2: AND metadata verification incomplete; '
+                    f'page={page}; selected={len(tags)}; candidates={len(items)}; '
+                    f'unverified={unknown}')
+            items = [item for item, verdict in zip(items, verdicts) if verdict is True]
         # Page count is the remote candidate-page bound, not a known exact hit count.
         return {'list':items,'page':page,'pagecount':max_page(root,page),'limit':len(items)}
     def homeContent(self,filter=True):

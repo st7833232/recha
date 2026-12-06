@@ -123,6 +123,20 @@ class Spider(BaseSpider):
     def _get(self, path, params=()):
         url=urljoin(self.BASE,path)
         r=requests.get(url,params=params,headers={'User-Agent':'Mozilla/5.0','Accept':'text/html','Referer':self.BASE},timeout=(5,12))
+        if r.status_code == 403:
+            # Report only non-secret response metadata. Do not retry denied requests.
+            mitigated = r.headers.get('cf-mitigated', '').lower()
+            ray = r.headers.get('cf-ray', '')
+            server = r.headers.get('Server', '')
+            if mitigated == 'challenge':
+                reason = 'Cloudflare challenge'
+            elif ray or 'cloudflare' in server.lower():
+                reason = '403 through Cloudflare (challenge not confirmed)'
+            else:
+                reason = '403 Forbidden (access denied)'
+            ray = re.sub(r'[^a-zA-Z0-9-]', '', ray)[:80]
+            suffix = ('; CF-Ray=' + ray) if ray else ''
+            raise requests.HTTPError('Hanime1: ' + reason + suffix, response=r)
         r.raise_for_status()
         if urlsplit(r.url).hostname != urlsplit(self.BASE).hostname: raise ValueError('unexpected redirect')
         return DOM(r.text).root

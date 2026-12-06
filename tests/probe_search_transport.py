@@ -41,21 +41,21 @@ def check(origin):
     except requests.RequestException as exc:
         emit(host=host, error=type(exc).__name__)
 
-def probe_search():
-    # Exercise the existing request contract with an artificial no-match query.
+def probe_search(key="webhtv-diagnostic-7f9d24a", primary_only=False):
+    # Compare the reported query to an artificial no-match control.
     # Record only transport and parser metadata, never response bodies or titles.
-    key = "webhtv-diagnostic-7f9d24a"
     spider = module.Spider.__new__(module.Spider)
     spider._debug = False
     origin = module.Spider.HOSTS[0].rstrip("/")
     spider.host = origin
     mobile = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     params = urlencode({"search2": "ndafeoafa", "search": key})
-    for name, url in [
+    endpoints = [
         ("primary", "https://hsck4.26img.com/?" + params),
         ("configured_origin", origin + "/?" + params),
         ("existing_fallback", origin + "/vodsearch/" + key + "-------------1---.html"),
-    ]:
+    ]
+    for name, url in endpoints[:1] if primary_only else endpoints:
         try:
             headers = spider._get_headers(origin + "/")
             headers["User-Agent"] = mobile
@@ -64,7 +64,7 @@ def probe_search():
                 with response:
                     final = urlsplit(response.url)
                     initial = urlsplit(url)
-                    metadata = dict(probe=name, status=response.status_code,
+                    metadata = dict(probe=name, query_kind="control" if key.startswith("webhtv-diagnostic") else "simplified" if key == "风流" else "traditional", status=response.status_code,
                                     redirect_statuses=[r.status_code for r in response.history],
                                     host_changed=final.netloc != initial.netloc,
                                     query_preserved=parse_qs(final.query).get("search") == [key],
@@ -89,6 +89,23 @@ def probe_search():
                         metadata["parser_state"] = "list_scope" if found else "no_list_scope"
                         metadata["parsed_count"] = len(items)
                         metadata["matching_count"] = len(spider._matching_search_items(items, key))
+                        from html.parser import HTMLParser
+                        class Structure(HTMLParser):
+                            def __init__(self):
+                                super().__init__()
+                                self.detail_links = 0
+                                self.titled_links = 0
+                            def handle_starttag(self, tag, attrs):
+                                if tag != "a": return
+                                attrs = dict(attrs)
+                                href = attrs.get("href") or ""
+                                if any(part in href for part in ("/voddetail/", "/vodplay/", "/v5/")):
+                                    self.detail_links += 1
+                                    self.titled_links += bool(attrs.get("title"))
+                        structure = Structure()
+                        structure.feed(html)
+                        metadata["detail_links"] = structure.detail_links
+                        metadata["titled_links"] = structure.titled_links
                     emit(**metadata)
         except requests.RequestException as exc:
             emit(probe=name, error=type(exc).__name__)
@@ -100,3 +117,5 @@ if __name__ == "__main__":
         check(origin.rstrip("/"))
 
     probe_search()
+    probe_search("风流", primary_only=True)
+    probe_search("風流", primary_only=True)

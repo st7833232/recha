@@ -472,9 +472,109 @@ class Spider(BaseSpider):
         return None
 
     # ===== 搜索 =====
+    def _parse_search_list(self, html, base_url):
+        from html.parser import HTMLParser
+
+        class SearchParser(HTMLParser):
+            VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+                    'link', 'meta', 'param', 'source', 'track', 'wbr'}
+
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.stack, self.cards, self.card = [], [], None
+                self.found = False
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                classes = set((attrs.get('class') or '').split())
+                scope = {'stui-vodlist', 'clearfix'} <= classes
+                self.found = self.found or scope
+                inside = scope or any(entry[1] for entry in self.stack)
+                if tag not in self.VOID:
+                    self.stack.append((tag, scope))
+                if tag == 'li' and inside and self.card is None:
+                    self.card = {'depth': len(self.stack), 'anchors': [], 'ad': False}
+                if self.card is not None:
+                    if 'pa-thumb' in classes:
+                        self.card['ad'] = True
+                    if tag == 'a':
+                        self.card['anchors'].append(attrs)
+
+            def handle_startendtag(self, tag, attrs):
+                self.handle_starttag(tag, attrs)
+                if tag not in self.VOID:
+                    self.handle_endtag(tag)
+
+            def handle_endtag(self, tag):
+                for i in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[i][0] == tag:
+                        if self.card is not None and i < self.card['depth']:
+                            self.cards.append(self.card)
+                            self.card = None
+                        del self.stack[i:]
+                        break
+
+        parser = SearchParser()
+        parser.feed(html)
+        parser.close()
+        items, seen = [], set()
+        for card in parser.cards:
+            if card['ad']:
+                continue
+            for anchor in card['anchors']:
+                href = anchor.get('href') or ''
+                title = (anchor.get('title') or '').strip()
+                target = urlparse(urljoin(base_url, href))
+                if target.netloc != urlparse(base_url).netloc:
+                    continue
+                match = re.match(r'^/(?:v5|vodplay|voddetail)/(\d+)(?=[./-]|$)', target.path)
+                if not match or not title:
+                    continue
+                vid = match.group(1)
+                if vid in seen:
+                    break
+                pic = anchor.get('data-original') or ''
+                items.append({'vod_id': vid, 'vod_name': title,
+                              'vod_pic': self._proxy_url(urljoin(base_url, pic)) if pic else '',
+                              'vod_remarks': ''})
+                seen.add(vid)
+                break
+        return parser.found, items
+
     def searchContent(self, key, quick, pg='1'):
-        page = int(pg) if pg else 1
-        url = f'{self.host}/vodsearch/{quote(key)}-------------{page}---.html'
-        html = self._fetch(url, referer=self.host)
+        from urllib.parse import urlencode, parse_qs
+        try:
+            page = max(1, int(pg or 1))
+        except (TypeError, ValueError):
+            page = 1
+        key = str(key or '').strip()
+        result = {'list': [], 'page': page, 'pagecount': 1, 'limit': 0, 'total': 0}
+        if not key or page != 1:
+            return result
+        params = urlencode({'search2': 'ndafeoafa', 'search': key})
+        mobile = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+        hosts = list(dict.fromkeys(['https://hsck4.26img.com', self.host.rstrip('/')]))
+        for host in hosts:
+            try:
+                headers = self._get_headers(host + '/')
+                headers['User-Agent'] = mobile
+                response = self.session.get(host + '/?' + params, headers=headers, timeout=8)
+                if response.status_code != 200:
+                    continue
+                if parse_qs(urlparse(response.url).query).get('search') != [key]:
+                    continue
+                response.encoding = 'utf-8'
+                found, items = self._parse_search_list(response.text, response.url)
+                if items:
+                    result.update(list=items, limit=len(items), total=len(items))
+                    return result
+                if found:
+                    self._log('搜索列表为空或链接格式不兼容')
+            except Exception as e:
+                self._log(f'搜索请求失败: {type(e).__name__}')
+        # 原有动态版搜索方式作为备用；不假设存在下一页。
+        url = f'{self.host}/vodsearch/{quote(key, safe="")}-------------1---.html'
+        html = self._fetch(url, referer=self.host, retries=1)
         items = self._parse_list(html) if html else []
-        return {'list': items, 'page': page, 'pagecount': page+1, 'limit': len(items), 'total': len(items)}
+        result.update(list=items, limit=len(items), total=len(items))
+        return result

@@ -490,7 +490,7 @@ class Spider(BaseSpider):
             if (target.scheme not in ('http', 'https')
                     or (target.scheme, target.netloc) != (expected.scheme, expected.netloc)
                     or target.username or target.password
-                    or target.path != '/view' or not target.query
+                    or target.path.rstrip('/') != '/view' or not target.query
                     or target.fragment or '$' in target.geturl()):
                 return ''
             return target.geturl()
@@ -585,7 +585,7 @@ class Spider(BaseSpider):
                         counts['reserved_delimiter_present'] += 1
                     if target.scheme != urlparse(base_url).scheme:
                         counts['scheme_mismatch'] += 1
-                    if target.path != '/view':
+                    if target.path.rstrip('/') != '/view':
                         counts['path_mismatch'] += 1
                     if not target.query:
                         counts['missing_query'] += 1

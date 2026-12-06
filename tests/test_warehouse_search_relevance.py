@@ -122,6 +122,18 @@ class ParserFixtureTests(TestCase):
                          [self.spider.host + "/view?id=123&mode=2", self.spider.host + "/view?id=124"])
         self.assertEqual(len(self.spider._matching_search_items(items, "sample123")), 1)
 
+    def test_query_result_trailing_slash_preserves_identifier(self):
+        html = ('<ul class="stui-vodlist clearfix">'
+                '<li><a href="/view/?id=123&amp;mode=2" title="Sample 123"></a>'
+                '<h4><a href="/view/?id=123&amp;mode=2" title="Sample 123">Sample 123</a></h4></li>'
+                '<li><a href="/view/other?id=124" title="Sample 124"></a></li></ul>')
+        reasons = {}
+        found, items = self.spider._parse_search_list(html, self.spider.host, diagnostics=reasons)
+        self.assertTrue(found)
+        self.assertEqual([v["vod_id"] for v in items], [self.spider.host + "/view/?id=123&mode=2"])
+        self.assertEqual(reasons["accepted"], 1)
+        self.assertEqual(reasons["path_mismatch"], 1)
+
     def test_opaque_identifier_detail_does_not_rewrite_url(self):
         link = "https://hsck4.26img.com/view?id=123&mode=2"
         self.spider._remember_search_items([item(link, "Sample 123")])

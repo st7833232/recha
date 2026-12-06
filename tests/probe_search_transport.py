@@ -148,6 +148,7 @@ def probe_search(key="webhtv-diagnostic-7f9d24a", primary_only=False):
         ("configured_origin", origin + "/?" + params),
         ("existing_fallback", origin + "/vodsearch/" + key + "-------------1---.html"),
     ]
+    failures = []
     for name, url in endpoints[:1] if primary_only else endpoints:
         try:
             headers = spider._get_headers(origin + "/")
@@ -178,21 +179,37 @@ def probe_search(key="webhtv-diagnostic-7f9d24a", primary_only=False):
                         metadata["parser_state"] = "short_response"
                     else:
                         html = body.decode("utf-8", errors="replace")
-                        found, items = spider._parse_search_list(html, response.url)
+                        reasons = {}
+                        found, items = spider._parse_search_list(html, response.url, diagnostics=reasons)
+                        metadata['parser_decisions'] = reasons
                         metadata["parser_state"] = "list_scope" if found else "no_list_scope"
                         metadata["parsed_count"] = len(items)
                         metadata["matching_count"] = len(spider._matching_search_items(items, key))
                         metadata.update(inspect_structure(html, response.url))
                     emit(**metadata)
+                    if name == "primary":
+                        if response.status_code != 200 or not metadata.get("query_preserved"):
+                            failures.append("primary_transport")
+                        elif metadata.get("parser_state") != "list_scope":
+                            failures.append("primary_structure")
+                        elif metadata.get("list_tag_counts", {}).get("li", 0) > 0 and not metadata.get("parsed_count"):
+                            failures.append("nonempty_list_unparsed")
         except requests.RequestException as exc:
             emit(probe=name, error=type(exc).__name__)
+            if name == "primary":
+                failures.append("primary_transport_exception")
         except Exception as exc:
             emit(probe=name, parser_error=type(exc).__name__)
+            if name == "primary":
+                failures.append("primary_parser_exception")
+    return failures
 
 if __name__ == "__main__":
     for origin in list(dict.fromkeys(module.Spider.HOSTS))[:6]:
         check(origin.rstrip("/"))
 
-    probe_search()
-    probe_search("风流", primary_only=True)
-    probe_search("風流", primary_only=True)
+    failures = probe_search()
+    failures += probe_search("风流", primary_only=True)
+    failures += probe_search("風流", primary_only=True)
+    if failures:
+        raise SystemExit("Live parser acceptance failed: " + ", ".join(failures))

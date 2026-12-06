@@ -512,8 +512,10 @@ class Spider(BaseSpider):
         while len(cache) > 300:
             cache.pop(next(iter(cache)))
 
-    def _parse_search_list(self, html, base_url):
+    def _parse_search_list(self, html, base_url, diagnostics=None):
         from html.parser import HTMLParser
+        from collections import Counter
+        counts = Counter()
 
         class SearchParser(HTMLParser):
             VOID = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
@@ -558,22 +560,38 @@ class Spider(BaseSpider):
         parser.feed(html)
         parser.close()
         items, seen = [], set()
+        counts['closed_cards'] = len(parser.cards)
         for card in parser.cards:
             if card['ad']:
+                counts['excluded_card_class'] += 1
                 continue
             for anchor in card['anchors']:
                 href = anchor.get('href') or ''
                 title = (anchor.get('title') or '').strip()
                 target = urlparse(urljoin(base_url, href))
                 if target.netloc != urlparse(base_url).netloc:
+                    counts['different_origin'] += 1
                     continue
                 match = re.match(r'^/(?:v5|vodplay|voddetail)/(\d+)(?=[./-]|$)', target.path)
                 if not title:
+                    counts['missing_title'] += 1
                     continue
                 vid = match.group(1) if match else self._query_result_url(href, base_url)
                 if not vid:
+                    counts['unrecognized_identifier'] += 1
+                    if target.fragment:
+                        counts['fragment_present'] += 1
+                    if '$' in target.geturl():
+                        counts['reserved_delimiter_present'] += 1
+                    if target.scheme != urlparse(base_url).scheme:
+                        counts['scheme_mismatch'] += 1
+                    if target.path != '/view':
+                        counts['path_mismatch'] += 1
+                    if not target.query:
+                        counts['missing_query'] += 1
                     continue
                 if vid in seen:
+                    counts['duplicate'] += 1
                     break
                 pic = anchor.get('data-original') or ''
                 items.append({'vod_id': vid, 'vod_name': title,
@@ -581,6 +599,9 @@ class Spider(BaseSpider):
                               'vod_remarks': ''})
                 seen.add(vid)
                 break
+        counts['accepted'] = len(items)
+        if diagnostics is not None:
+            diagnostics.update(counts)
         return parser.found, items
 
     # Same character mapping as WebHTV TraditionalSimplified.swift (first pair wins).

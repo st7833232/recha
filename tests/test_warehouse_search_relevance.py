@@ -77,5 +77,37 @@ class SearchRelevanceTests(TestCase):
         self.spider.session.get.assert_not_called()
         self.spider._fetch.assert_not_called()
 
+class ParserFixtureTests(TestCase):
+    def setUp(self):
+        self.spider = module.Spider.__new__(module.Spider)
+        self.spider.host = "https://example.invalid"
+        self.spider._debug = False
+        self.spider._proxy_url = lambda value: value
+
+    def test_real_parser_handles_empty_list(self):
+        found, items = self.spider._parse_search_list(
+            '<ul class="stui-vodlist clearfix"></ul>', self.spider.host)
+        self.assertTrue(found)
+        self.assertEqual(items, [])
+
+    def test_real_parser_distinguishes_missing_scope(self):
+        found, items = self.spider._parse_search_list(
+            '<html><body>Temporary page</body></html>', self.spider.host)
+        self.assertFalse(found)
+        self.assertEqual(items, [])
+
+    def test_real_parser_and_filter_on_synthetic_cards(self):
+        html = ('<ul class="stui-vodlist clearfix">'
+                '<li><a href="/voddetail/1.html" title="Sample 123"></a></li>'
+                '<li><a href="/voddetail/2.html" title="Different title"></a></li>'
+                '<li><a href="/voddetail/1.html" title="Sample 123"></a></li>'
+                '<li><a class="pa-thumb" href="/voddetail/3.html" title="Sample 123 ad"></a></li>'
+                '</ul>')
+        found, items = self.spider._parse_search_list(html, self.spider.host)
+        self.assertTrue(found)
+        self.assertEqual(len(items), 2)
+        matches = self.spider._matching_search_items(items, "sample123")
+        self.assertEqual([v["vod_id"] for v in matches], ["1"])
+
 if __name__ == "__main__":
     main()

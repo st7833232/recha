@@ -4,6 +4,7 @@ Reference: Han1meViewer (Apache-2.0), independently implemented.
 """
 import re
 import json
+import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode
 from concurrent.futures import ThreadPoolExecutor
@@ -14,6 +15,17 @@ try:
     from base.spider import Spider as BaseSpider
 except ImportError:
     class BaseSpider: pass
+
+# Public option metadata adapted from Han1meViewer (Apache-2.0).
+# https://github.com/misaka10032w/Han1meViewer/tree/main/app/src/main/assets/search_options
+# Live site controls take precedence; see licenses/Han1meViewer-LICENSE.txt.
+FALLBACK_GENRES = {"裏番":"裏番","泡麵番":"泡麵番","Motion Anime":"Motion Anime","3DCG":"3D動畫","2.5D":"2.5D","2D動畫":"2D動畫","AI生成":"AI生成","MMD":"MMD","Cosplay":"Cosplay","新番預告":"新番預告片"}
+FALLBACK_SORTS = {"最新上市":"最新上市","最新上傳":"最新上傳","本日排行":"本日排行","本週排行":"本週排行","本月排行":"本月排行","觀看次數":"觀看次數","讚好比例":"讚好比例","他們在看":"他們在看","時長最長":"時長最長"}
+FALLBACK_TAGS = {"無碼":"無碼","AI解碼":"AI解碼","中文字幕":"中文字幕","中文配音":"中文配音","同人作品":"同人作品","斷面圖":"斷面圖","ASMR":"ASMR","1080p":"1080P","60FPS":"60FPS"}
+
+def normalize_tag(value):
+    value = unicodedata.normalize('NFKC', str(value or '')).strip().lstrip('#').strip()
+    return re.sub(r'\s*\([\d,.]+\)\s*$', '', value).strip().casefold()
 
 class Node:
     def __init__(self, tag='', attrs=()):
@@ -44,16 +56,34 @@ class DOM(HTMLParser):
             if self.stack[i].tag == tag: del self.stack[i:]; break
     def handle_data(self, text): self.stack[-1].children.append(text)
 
-def options(root, name):
+def options(root, name, base='https://hanime1.me/'):
     result = {}
     labels = {x.a('for'): x.text() for x in root.nodes() if x.tag == 'label' and x.a('for')}
+    accepted = {name, name.rstrip('[]')}
+    def add(value, label=''):
+        value = str(value or '').strip()
+        if not value or len(value) > 128 or value in ('all', '全部', '不限', '預設'):
+            return
+        label = str(label or value).strip()
+        result.setdefault(value, label if len(label) <= 160 else value)
     for n in root.nodes():
-        if n.a('name') != name: continue
-        if n.tag == 'select':
+        named = n.a('name') in accepted or n.a('data-name') in accepted
+        if named and n.tag == 'select':
             for o in n.nodes():
-                if o.tag == 'option' and o.a('value'): result[o.a('value')] = o.text() or o.a('value')
-        elif n.tag == 'input' and n.a('type') in ('checkbox','radio') and n.a('value'):
-            result[n.a('value')] = labels.get(n.a('id')) or n.a('value')
+                if o.tag == 'option': add(o.a('value'), o.text())
+        elif named and n.tag == 'input' and n.a('type').lower() in ('checkbox','radio'):
+            add(n.a('value'), labels.get(n.a('id')) or n.a('aria-label'))
+        elif named and n.tag in ('button','a','div','span','li'):
+            add(n.a('data-value') or n.a('value'), n.text())
+        if n.tag == 'a' and n.a('href'):
+            target = urlsplit(urljoin(base, n.a('href')))
+            if target.hostname != urlsplit(base).hostname or target.path.rstrip('/') != '/search':
+                continue
+            values = parse_qs(target.query)
+            for key in accepted:
+                selected = values.get(key, [])
+                if len(selected) == 1 and normalize_tag(n.text()) == normalize_tag(selected[0]):
+                    add(selected[0], n.text())
     return result
 
 def tags_from(extend):
@@ -119,11 +149,15 @@ class Spider(BaseSpider):
     BASE = 'https://hanime1.me/'
     SLOTS = 5
     def __init__(self):
-        super().__init__(); self.genres={}; self.tags={}; self.sorts={}; self.cards={}
+        super().__init__()
+        self.genres = dict(FALLBACK_GENRES)
+        self.tags = dict(FALLBACK_TAGS)
+        self.sorts = dict(FALLBACK_SORTS)
+        self.cards = {}
         self._session = requests.Session()
         self._session.headers.update({'User-Agent': 'WebHTV-TVBox/1.0 (Python requests)', 'Accept': 'text/html,application/xhtml+xml'})
         self._session_lock = RLock()
-    def getName(self): return 'Hanime1 (preview v3)'
+    def getName(self): return 'Hanime1 (filters-r1)'
     def init(self, extend=''): pass
     def _get(self, path, params=()):
         url=urljoin(self.BASE,path)
@@ -146,15 +180,17 @@ class Spider(BaseSpider):
             body = r.text[:20000]
             code = re.search(r'(?i)\berror\s*(?:code\s*)?(10\d{2})\b', body)
             if code: suffix += '; error-code=' + code.group(1)
-            raise requests.HTTPError('Hanime1 v3: ' + reason + suffix + '; endpoint=' + path, response=r)
+            raise requests.HTTPError('Hanime1 filters-r1: ' + reason + suffix + '; endpoint=' + path, response=r)
         r.raise_for_status()
         if urlsplit(r.url).hostname != urlsplit(self.BASE).hostname: raise ValueError('unexpected redirect')
         return DOM(r.text).root
     def _discover(self,root):
-        self.genres.update(options(root,'genre')); self.tags.update(options(root,'tags[]')); self.sorts.update(options(root,'sort'))
+        self.genres.update(options(root, 'genre', self.BASE))
+        self.tags.update(options(root, 'tags[]', self.BASE))
+        self.sorts.update(options(root, 'sort', self.BASE))
     def _filters(self):
         tags=[{'n':'不限','v':''}]+[{'n':n,'v':v} for v,n in self.tags.items()]
-        groups=[{'key':f'tag_{i}','name':f'子類別 {i}','value':tags} for i in range(1,self.SLOTS+1)]
+        groups=[{'key':f'tag_{i}','name':f'子類別 {i}（AND）','value':tags} for i in range(1,self.SLOTS+1)] if self.tags else []
         if self.sorts: groups.append({'key':'sort','name':'排序','value':[{'n':'預設','v':''}]+[{'n':n,'v':v} for v,n in self.sorts.items()]})
         return groups
     @lru_cache(maxsize=256)
@@ -179,9 +215,11 @@ class Spider(BaseSpider):
         self.cards.update({i['vod_id']:i for i in items})
         # Fail closed: verify all requested tags against detail labels where necessary.
         if tags:
-            wanted={self.tags.get(t,t) for t in tags}
+            wanted=[{normalize_tag(t), normalize_tag(self.tags.get(t,t))} for t in tags]
             def matches(item):
-                try: return wanted.issubset(self._detail(item['vod_id'])[0])
+                try:
+                    available = {normalize_tag(t) for t in self._detail(item['vod_id'])[0]}
+                    return all(bool(aliases & available) for aliases in wanted)
                 except (requests.RequestException,ValueError): return False
             with ThreadPoolExecutor(max_workers=4) as ex: items=[i for i,ok in zip(items,ex.map(matches,items)) if ok]
         # Page count is the remote candidate-page bound, not a known exact hit count.
@@ -192,7 +230,9 @@ class Spider(BaseSpider):
         if filter: result['filters']={c['type_id']:self._filters() for c in classes}
         return result
     def homeVideoContent(self): return {'list':self._list()['list']}
-    def categoryContent(self,tid,pg,filter,extend): return self._list(pg,genre='' if tid=='all' else tid,extend=extend if filter else {})
+    def categoryContent(self,tid,pg,filter,extend):
+        # Clients can send actual selections with filter=False; honor the selections.
+        return self._list(pg, genre='' if tid in ('all','全部') else tid, extend=extend or {})
     def searchContent(self,key,quick=False,pg='1'): return self._list(pg,keyword=key) if str(key or '').strip() else {'list':[],'page':1,'pagecount':1,'limit':0}
     def detailContent(self,ids):
         if isinstance(ids,str): ids=[ids]

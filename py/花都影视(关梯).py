@@ -1,5 +1,5 @@
 # coding=utf-8
-import re, html, base64, requests, urllib.parse, json
+import re, html, base64, requests, urllib.parse, json, unicodedata
 from base.spider import Spider
 
 pub_urls = ["https://abc.hdfby.com","https://b.hdfby.com","https://b.hdfby.net","https://b.hdfby.org"]
@@ -13,6 +13,7 @@ class Spider(Spider):
         self.ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0"
         self.session = requests.Session()
         self.cache = {}
+        self.search_pages = {}
         self.headers = {"User-Agent":self.ua,"Accept":"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8","Referer":"https://hd28.huadutx.com/","Accept-Language":"zh-CN,zh;q=0.9"}
         self.host = self._domain()
         self.headers["Referer"] = self.host
@@ -236,9 +237,91 @@ class Spider(Spider):
         area = self._txt(self._mid(text, "时长：", "p>"))
         play = self._play_page(text, did)
         return {"list":[{"vod_id":did,"vod_name":name,"vod_pic":pic,"vod_director":director,"vod_actor":actor,"vod_remarks":remarks,"vod_year":year,"vod_area":area,"vod_content":content,"vod_play_from":"花都专线","vod_play_url":"播放$" + play}]}
+    @staticmethod
+    def _search_normalize(value):
+        value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        return "".join(c for c in value if c.isalnum())
+
+    def _search_matches(self, item, key):
+        # Compare meaningful title text, not the HTML of an entire recommendation card.
+        # All whitespace-delimited terms must match; punctuation and case do not matter.
+        terms = [self._search_normalize(t) for t in key.split()]
+        terms = [t for t in terms if t]
+        title = self._search_normalize(item.get("vod_name", ""))
+        return bool(terms) and all(t in title for t in terms)
+
+    def _search_next(self, text, current, key, pg):
+        # Follow only an actual pagination link from the returned search page.
+        # Do not invent an endless page count or re-fetch the first page.
+        current_parts = urllib.parse.urlsplit(current)
+        for tag, inner in re.findall(r'(<a\b[^>]*>)([\s\S]*?)</a>', text, re.I):
+            label = self._txt(inner).strip()
+            rel = self._attr(tag, "rel").lower().split()
+            if "next" not in rel and label not in (
+                str(pg + 1), "下一页", "下一頁", "下页", "下頁", ">", "›", "»"
+            ):
+                continue
+            href = self._attr(tag, "href")
+            if not href or href.startswith(("#", "javascript:")):
+                continue
+            url = urllib.parse.urljoin(current, href)
+            parts = urllib.parse.urlsplit(url)
+            if (parts.scheme, parts.netloc) != (current_parts.scheme, current_parts.netloc):
+                continue
+            if not re.search(r'/vodsearch(?:/|[-.])', parts.path, re.I):
+                continue
+            query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+            if "wd" in query and query["wd"] != [key]:
+                continue
+            if "wd" not in query:
+                # Some templates put the keyword in the URL path instead of its query.
+                path_key = self._search_normalize(urllib.parse.unquote(parts.path))
+                if self._search_normalize(key) not in path_key:
+                    # Search forms with an empty keyword path need the original wd.
+                    if not re.fullmatch(r'/vodsearch/[-0-9]+\.html', parts.path, re.I):
+                        continue
+                    new_query = parts.query + ("&" if parts.query else "") + urllib.parse.urlencode({"wd": key})
+                    url = urllib.parse.urlunsplit(parts._replace(query=new_query))
+            if url != current:
+                return url
+        return ""
+
     def searchContentPage(self, key, quick, pg):
-        items = self._videos(self._get(self._fix("/vodsearch/-------------.html?wd=" + urllib.parse.quote(key))))
-        return {"list":items,"page":int(pg),"pagecount":9999,"limit":90,"total":999999}
+        key = str(key or "").strip()
+        try:
+            pg = max(1, int(pg or 1))
+        except (ValueError, TypeError):
+            pg = 1
+        empty = {"list": [], "page": pg, "pagecount": pg, "limit": 90}
+        if not self._search_normalize(key):
+            return empty
+        if pg == 1:
+            url = self._fix("/vodsearch/-------------.html?" + urllib.parse.urlencode({"wd": key}))
+            if key not in self.search_pages and len(self.search_pages) >= 32:
+                self.search_pages.pop(next(iter(self.search_pages)))
+            state = {"urls": {1: url}, "seen": {}}
+            self.search_pages[key] = state
+        else:
+            state = self.search_pages.get(key)
+            if not state or pg not in state["urls"]:
+                return empty
+            url = state["urls"][pg]
+        text = self._get(url, fresh=True)
+        if not text:
+            return empty
+        previous_ids = set().union(*(ids for page, ids in state["seen"].items() if page < pg))
+        items = [item for item in self._videos(text)
+                 if self._search_matches(item, key) and item.get("vod_id") not in previous_ids]
+        state["seen"][pg] = {item["vod_id"] for item in items}
+        next_url = self._search_next(text, url, key, pg)
+        # A repeated or unrelated response must not create a pagination loop.
+        if next_url and next_url not in {v for p, v in state["urls"].items() if p <= pg}:
+            state["urls"][pg + 1] = next_url
+        else:
+            state["urls"].pop(pg + 1, None)
+            next_url = ""
+        return {"list": items, "page": pg, "pagecount": pg + 1 if next_url else pg,
+                "limit": 90}
     def searchContent(self, key, quick, pg="1"):
         return self.searchContentPage(key, quick, pg)
     def playerContent(self, flag, id, vipFlags):

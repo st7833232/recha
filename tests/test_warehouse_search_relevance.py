@@ -49,6 +49,28 @@ class SearchRelevanceTests(TestCase):
         self.assertEqual([v["vod_id"] for v in answer["list"]], ["2"])
         self.assertEqual(answer["pagecount"], 1)
 
+    def test_traditional_and_simplified_titles_match(self):
+        for query, title in [("風流", "风流"), ("风流", "風流"), ("電影", "电影")]:
+            self.assertEqual(self.spider._matching_search_items([item(1, title)], query),
+                             [item(1, title)])
+        self.assertEqual(self.spider._matching_search_items([item(1, "其他電影")], "風流"), [])
+
+    def test_traditional_query_uses_simplified_first(self):
+        from urllib.parse import parse_qs, urlparse
+        self.spider._parse_search_list.return_value = (True, [item(1, "风流")])
+        answer = self.spider.searchContent("風流", False)
+        self.assertEqual([v["vod_id"] for v in answer["list"]], ["1"])
+        url = self.spider.session.get.call_args.args[0]
+        self.assertEqual(parse_qs(urlparse(url).query)["search"], ["风流"])
+
+    def test_original_keyword_is_retried(self):
+        self.spider._parse_search_list.side_effect = [
+            (True, []), (True, []), (True, [item(1, "風流")])]
+        answer = self.spider.searchContent("風流", False)
+        self.assertEqual([v["vod_id"] for v in answer["list"]], ["1"])
+        from urllib.parse import parse_qs, urlparse
+        self.assertEqual(parse_qs(urlparse(self.spider.session.get.call_args.args[0]).query)["search"], ["風流"])
+
     def test_empty_or_second_page_makes_no_request(self):
         for key, page in [(" ", 1), ("---", 1), ("ABC", 2)]:
             self.assertEqual(self.spider.searchContent(key, False, page)["list"], [])

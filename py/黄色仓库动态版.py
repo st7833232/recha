@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import sys, re, json, base64, threading, time, random
+import sys, re, json, base64, threading, time, random, unicodedata
 import requests, urllib3
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -541,6 +541,27 @@ class Spider(BaseSpider):
                 break
         return parser.found, items
 
+    @staticmethod
+    def _search_normalize(value):
+        return ''.join(c for c in unicodedata.normalize('NFKC', str(value or '')).casefold()
+                       if c.isalnum())
+
+    def _matching_search_items(self, items, key):
+        # A search URL is not proof that the response contains search results:
+        # some mirrors return the home/recommendation list with HTTP 200.
+        terms = [self._search_normalize(part) for part in key.split()]
+        terms = [part for part in terms if part]
+        if not terms:
+            return []
+        result, seen = [], set()
+        for item in items:
+            title = self._search_normalize(item.get('vod_name'))
+            vid = item.get('vod_id')
+            if vid and vid not in seen and all(term in title for term in terms):
+                result.append(item)
+                seen.add(vid)
+        return result
+
     def searchContent(self, key, quick, pg='1'):
         from urllib.parse import urlencode, parse_qs
         try:
@@ -549,7 +570,7 @@ class Spider(BaseSpider):
             page = 1
         key = str(key or '').strip()
         result = {'list': [], 'page': page, 'pagecount': 1, 'limit': 0, 'total': 0}
-        if not key or page != 1:
+        if not self._search_normalize(key) or page != 1:
             return result
         params = urlencode({'search2': 'ndafeoafa', 'search': key})
         mobile = 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
@@ -565,16 +586,17 @@ class Spider(BaseSpider):
                     continue
                 response.encoding = 'utf-8'
                 found, items = self._parse_search_list(response.text, response.url)
+                items = self._matching_search_items(items, key)
                 if items:
                     result.update(list=items, limit=len(items), total=len(items))
                     return result
                 if found:
-                    self._log('搜索列表为空或链接格式不兼容')
+                    self._log('未返回符合关键词的标题，尝试其他搜索入口')
             except Exception as e:
                 self._log(f'搜索请求失败: {type(e).__name__}')
         # 原有动态版搜索方式作为备用；不假设存在下一页。
         url = f'{self.host}/vodsearch/{quote(key, safe="")}-------------1---.html'
         html = self._fetch(url, referer=self.host, retries=1)
-        items = self._parse_list(html) if html else []
+        items = self._matching_search_items(self._parse_list(html), key) if html else []
         result.update(list=items, limit=len(items), total=len(items))
         return result

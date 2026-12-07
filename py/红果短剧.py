@@ -144,7 +144,7 @@ READ_AHEAD_SIZE = 8 * 1024 * 1024
 READ_AHEAD_TTL = 25.0
 READ_AHEAD_TIMEOUT = 6.0
 READ_AHEAD_MIN_SEQUENTIAL = 999      # 停用背景併發預讀，避免 2 倍速請求撞車與 CDN 限流
-PERF_REVISION = "anti-stall-2x-v4"
+PERF_REVISION = "anti-stall-2x-v5"
 HTTP_SESSION_IDLE_LIMIT = 45.0
 PERF_SAMPLE_LIMIT = 40
 HTTP_CONNECT_LIMIT = 5.0
@@ -261,7 +261,7 @@ def _proto(fields) -> bytes:
         elif ftype == "float":
             parts.append(_varint(tag * 8 + 5) + struct.pack("<f", float(val)))
         elif ftype == "empty":
-            parts.append(_varint(tag * 8 + 2) + b" ")
+            parts.append(_varint(tag * 8 + 2) + b"\x00")
         else:
             b = val if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8")
             if b:
@@ -346,7 +346,7 @@ class _CarrierV5:
             [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
         )[word]
         initial = (0xBBB5DE72, 0xD4638D5B, 0x92A5F73B, 0x89F8A1C9)[word]
-        expanded = bytearray(_xor_bytes(struct.pack("<I", initial) * 4, key) + b" " * 32)
+        expanded = bytearray(_xor_bytes(struct.pack("<I", initial) * 4, key) + b"\x00" * 32)
         rounds = 8
         for i in range(4, 12):
             at = 4 * (i - 1)
@@ -459,7 +459,7 @@ def _helios(ts: int, _rand: bytes = b"") -> str:
 def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce_str: str,
             started_ms: int, values: dict | None = None) -> str:
     f13 = _hash_f13(q_hash, b_hash, ts)
-    flags = b" " * 8
+    flags = b"\x00" * 8
     unset_cnt = 694367
     unset_int = -999999
     not_set = "!notset!"
@@ -528,7 +528,7 @@ def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce
 def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 369,
             nonce: str = "", started_ms: int = 0):
     ts = int(now_ms // 1000)
-    b_hash = hashlib.md5(body).digest() if body is not None else b" " * 16
+    b_hash = hashlib.md5(body).digest() if body is not None else b"\x00" * 16
     for offset in range(1024):
         ticket = now_ms + offset
         vals = {**values, "_rticket": str(ticket)}
@@ -663,7 +663,7 @@ def _get_tenc_iv_size(data: bytes, stbl: dict) -> int:
 
 
 def _append_sample_spans(samples: list, data: bytes, pos: int, sample_off: int, sample_sz: int, iv_size: int, has_subsamples: bool):
-    iv = data[pos:pos + iv_size].ljust(16, b" ")
+    iv = data[pos:pos + iv_size].ljust(16, b"\x00")
     pos += iv_size
     if has_subsamples:
         sub_cnt = struct.unpack_from(">H", data, pos)[0]
@@ -792,7 +792,7 @@ def _parse_cenc_track(data: bytes, trak: dict):
 def _zero_box_to_free(header: bytearray, box: dict):
     if box["end"] - box["offset"] >= 8:
         header[box["offset"] + 4:box["offset"] + 8] = b"free"
-        header[box["body"]:box["end"]] = b" " * (box["end"] - box["body"])
+        header[box["body"]:box["end"]] = b"\x00" * (box["end"] - box["body"])
 
 
 def prepare_cenc_header(head: bytes, key: bytes | None, codec: str):
@@ -882,7 +882,7 @@ def decrypt_partial(data: bytes, start: int, key: bytes | None, header: bytes, s
         ctr = Counter.new(128, initial_value=iv_int)
         cipher = AES.new(key, AES.MODE_CTR, counter=ctr)
         if skip:
-            cipher.decrypt(b" " * skip)
+            cipher.decrypt(b"\x00" * skip)
         chunk = bytes(out[o_start - start:o_end - start])
         out[o_start - start:o_end - start] = cipher.decrypt(chunk)
     return bytes(out)
@@ -1094,7 +1094,7 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _clean_url(u) -> str:
-        return str(u or "").replace("\/", "/").replace("\u0026", "&").replace("&amp;", "&").strip()
+        return str(u or "").replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&").strip()
 
     def _to_vod(self, item: dict) -> dict:
         src = item.get("video_data") if isinstance(item.get("video_data"), dict) else item
@@ -1520,7 +1520,7 @@ class Spider(_BaseSpider):
                 ("protectedPlayback", "protected_playback", "need_login", "need_pay", "is_drm", "drm", "is_encrypted")):
             return ""
         raw = info.get("main_url") or info.get("backup_url")
-        if not isinstance(raw, str) or not raw or len(raw) > 8192 or re.search(r"[\s\]", raw):
+        if not isinstance(raw, str) or not raw or len(raw) > 8192 or re.search(r"[\s\\]", raw):
             return ""
         try:
             parsed = urlsplit(raw)

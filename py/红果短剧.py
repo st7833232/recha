@@ -1,16 +1,6 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: GPL-3.0-only
-"""Hongguo Short Drama spider for Android webhtv (Chaquopy).
-
-Combines:
-- Public web catalog/search/rank from hongguoduanju.com
-- Full episode list via signed /novel/player/video_detail/v1/
-- Playback via:
-  1. Optional self-hosted hongguo-web proxy (extend={"proxy": "http://host:8787"})
-  2. Public web fallback (hongguoduanju.com/api/video/protected/fallback-play-info)
-  3. App V5 multi-route playback (preload/v1, video_tab, player/v1, video_model/v1)
-     ported from jackotom/hongguo-drama + CENC AES-128-CTR localProxy decryption.
-"""
+"""Hongguo Short Drama spider for Android webhtv (Chaquopy) - 2x Speed Anti-Stall Patched."""
 from __future__ import annotations
 
 import base64
@@ -62,7 +52,7 @@ REGISTER_URLS = (
     "https://log5-applog-lf.fqnovel.com/service/2/device_register/?tt_data=a&cronet_version=8d40f833_2026-03-03&ttnet_version=4.2.243.31-douyin&use_store_region_cookie=1",
 )
 
-WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+WEB_UA = "Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 REGISTER_UA = "com.phoenix.read/74532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3)"
 V5_UA = "com.phoenix.read/74332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:8d40f833 2026-03-03 QuicVersion:21ac1950 2025-11-18)"
 
@@ -145,18 +135,19 @@ CATEGORY_FILTERS = [
     ]},
 ]
 
-SEG_SIZE = 1024 * 1024
-INITIAL_RANGE_SIZE = 256 * 1024
-STARTUP_SEG_SIZE = 512 * 1024
-WARM_SEG_SIZE = 2 * SEG_SIZE
-READ_AHEAD_SIZE = 4 * SEG_SIZE
-READ_AHEAD_TTL = 20.0
-READ_AHEAD_TIMEOUT = 4.0
-READ_AHEAD_MIN_SEQUENTIAL = 2
-PERF_REVISION = "latency-stability-2"
+# 【針對 2 倍速觀看優化】起播秒開 (2MB) + 第二段直接拉完整集 (16MB)
+SEG_SIZE = 16 * 1024 * 1024          # 後續單次直接給足 16MB（完整涵蓋整集 1 分鐘短劇）
+INITIAL_RANGE_SIZE = 512 * 1024      # 讀取 MP4 moov 標頭的初始範圍
+STARTUP_SEG_SIZE = 2 * 1024 * 1024   # 首段 2MB，確保 2 倍速下也能秒開且不抽乾
+WARM_SEG_SIZE = 16 * 1024 * 1024
+READ_AHEAD_SIZE = 8 * 1024 * 1024
+READ_AHEAD_TTL = 25.0
+READ_AHEAD_TIMEOUT = 6.0
+READ_AHEAD_MIN_SEQUENTIAL = 999      # 停用背景併發預讀，避免 2 倍速請求撞車與 CDN 限流
+PERF_REVISION = "anti-stall-2x-v4"
 HTTP_SESSION_IDLE_LIMIT = 45.0
 PERF_SAMPLE_LIMIT = 40
-HTTP_CONNECT_LIMIT = 4.0
+HTTP_CONNECT_LIMIT = 5.0
 DETAIL_HTTP_BUDGET = 30.0
 PLAYBACK_HTTP_BUDGET = 25.0
 PUBLIC_CACHE_LIMIT = 16
@@ -199,7 +190,7 @@ def _quality_score(label: str) -> int:
 
 
 # ---------------------------------------------------------------------------
-# SM3 & V5 Signing (1:1 port of jackotom/hongguo-drama/src/native/playback-v5.js)
+# SM3 & V5 Signing
 # ---------------------------------------------------------------------------
 
 def _rol32(val: int, n: int) -> int:
@@ -270,7 +261,7 @@ def _proto(fields) -> bytes:
         elif ftype == "float":
             parts.append(_varint(tag * 8 + 5) + struct.pack("<f", float(val)))
         elif ftype == "empty":
-            parts.append(_varint(tag * 8 + 2) + b"\x00")
+            parts.append(_varint(tag * 8 + 2) + b" ")
         else:
             b = val if isinstance(val, (bytes, bytearray)) else str(val).encode("utf-8")
             if b:
@@ -355,7 +346,7 @@ class _CarrierV5:
             [0, 9, 14, 15, 4, 13, 2, 3, 8, 1, 6, 11, 12, 5, 10, 7],
         )[word]
         initial = (0xBBB5DE72, 0xD4638D5B, 0x92A5F73B, 0x89F8A1C9)[word]
-        expanded = bytearray(_xor_bytes(struct.pack("<I", initial) * 4, key) + b"\x00" * 32)
+        expanded = bytearray(_xor_bytes(struct.pack("<I", initial) * 4, key) + b" " * 32)
         rounds = 8
         for i in range(4, 12):
             at = 4 * (i - 1)
@@ -467,9 +458,8 @@ def _helios(ts: int, _rand: bytes = b"") -> str:
 
 def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce_str: str,
             started_ms: int, values: dict | None = None) -> str:
-    """Port of openhongguo/internal/protocol/sign/medusa_v5.go (Status=369 real-device profile)."""
     f13 = _hash_f13(q_hash, b_hash, ts)
-    flags = b"\x00" * 8
+    flags = b" " * 8
     unset_cnt = 694367
     unset_int = -999999
     not_set = "!notset!"
@@ -538,7 +528,7 @@ def _medusa(q_hash: bytes, b_hash: bytes, ts: int, did: str, field21: int, nonce
 def sign_v5(base: str, values: dict, body: bytes | None, now_ms: int, field21: int = 369,
             nonce: str = "", started_ms: int = 0):
     ts = int(now_ms // 1000)
-    b_hash = hashlib.md5(body).digest() if body is not None else b"\x00" * 16
+    b_hash = hashlib.md5(body).digest() if body is not None else b" " * 16
     for offset in range(1024):
         ticket = now_ms + offset
         vals = {**values, "_rticket": str(ticket)}
@@ -673,7 +663,7 @@ def _get_tenc_iv_size(data: bytes, stbl: dict) -> int:
 
 
 def _append_sample_spans(samples: list, data: bytes, pos: int, sample_off: int, sample_sz: int, iv_size: int, has_subsamples: bool):
-    iv = data[pos:pos + iv_size].ljust(16, b"\x00")
+    iv = data[pos:pos + iv_size].ljust(16, b" ")
     pos += iv_size
     if has_subsamples:
         sub_cnt = struct.unpack_from(">H", data, pos)[0]
@@ -802,7 +792,7 @@ def _parse_cenc_track(data: bytes, trak: dict):
 def _zero_box_to_free(header: bytearray, box: dict):
     if box["end"] - box["offset"] >= 8:
         header[box["offset"] + 4:box["offset"] + 8] = b"free"
-        header[box["body"]:box["end"]] = b"\x00" * (box["end"] - box["body"])
+        header[box["body"]:box["end"]] = b" " * (box["end"] - box["body"])
 
 
 def prepare_cenc_header(head: bytes, key: bytes | None, codec: str):
@@ -892,7 +882,7 @@ def decrypt_partial(data: bytes, start: int, key: bytes | None, header: bytes, s
         ctr = Counter.new(128, initial_value=iv_int)
         cipher = AES.new(key, AES.MODE_CTR, counter=ctr)
         if skip:
-            cipher.decrypt(b"\x00" * skip)
+            cipher.decrypt(b" " * skip)
         chunk = bytes(out[o_start - start:o_end - start])
         out[o_start - start:o_end - start] = cipher.decrypt(chunk)
     return bytes(out)
@@ -914,7 +904,6 @@ class Spider(_BaseSpider):
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
-        # One active stream, one initial prefix and one bounded forward window.
         self._media_cache_lock = threading.Lock()
         self._cache_stream = None
         self._cache_generation = 0
@@ -961,14 +950,12 @@ class Spider(_BaseSpider):
         return remaining is not None and remaining <= 0.1
 
     def _record_latency(self, category, elapsed_ms):
-        """Small process-local latency sample, without media URLs or identifiers."""
         with self._perf_lock:
             values = self._perf_samples.setdefault(category, [])
             values.append(elapsed_ms)
             del values[:-PERF_SAMPLE_LIMIT]
             count = len(values)
             ordered = sorted(values)
-        # Nearest-rank percentiles, useful for comparing occasional slow starts.
         p50 = ordered[(50 * count + 99) // 100 - 1]
         p95 = ordered[(95 * count + 99) // 100 - 1]
         if count >= 5:
@@ -984,7 +971,6 @@ class Spider(_BaseSpider):
             session.close()
 
     def _with_http_budget(self, seconds, operation, *args):
-        """Soft total network budget; never leak a caller's deadline to a later request."""
         previous = getattr(self._http_local, "deadline", None)
         previous_count = getattr(self._http_local, "request_count", None)
         self._http_local.request_count = 0
@@ -998,14 +984,11 @@ class Spider(_BaseSpider):
             self._http_local.deadline = previous
             self._http_local.request_count = None if previous_count is None else previous_count + count
             elapsed = int((time.monotonic() - began) * 1000)
-            # Warning for slow paths so Android runtimes using the default Python log level
-            # can capture it; no URLs, request bodies or credentials are included.
             log = _LOG.warning if elapsed >= 1000 or operation.__name__ == "_player_content" else _LOG.debug
             log("hongguo operation=%s elapsed_ms=%d requests=%d",
                 operation.__name__, elapsed, count)
 
     def _http(self, method, url, **kwargs):
-        """Reuse connections per worker; keep the old per-request cookie semantics."""
         remaining = self._remaining_http_budget()
         if remaining is not None and remaining <= 0.1:
             raise TimeoutError("HTTP operation budget exhausted")
@@ -1038,7 +1021,6 @@ class Spider(_BaseSpider):
             status = response.status_code
             return response
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-            # Do not replay requests automatically. A later caller gets a fresh connection pool.
             self._discard_http_session()
             raise
         finally:
@@ -1051,7 +1033,6 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _public_cache_age(headers):
-        # Only explicitly cacheable public responses; never cache private or no-store data.
         directives = {}
         for item in str(headers.get("Cache-Control", "")).lower().split(","):
             name, _, value = item.strip().partition("=")
@@ -1092,8 +1073,6 @@ class Spider(_BaseSpider):
                 self._public_cache.popitem(last=False)
 
     def _router_data(self, url: str) -> dict:
-        # Public catalog/ranking pages only. Detail/player responses may contain playback
-        # credentials and must never be retained here.
         cacheable = url.startswith((f"{SITE}/category?", f"{SITE}/rank/"))
         if cacheable:
             cached = self._public_cached(url)
@@ -1115,7 +1094,7 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _clean_url(u) -> str:
-        return str(u or "").replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&").strip()
+        return str(u or "").replace("\/", "/").replace("\u0026", "&").replace("&amp;", "&").strip()
 
     def _to_vod(self, item: dict) -> dict:
         src = item.get("video_data") if isinstance(item.get("video_data"), dict) else item
@@ -1306,7 +1285,6 @@ class Spider(_BaseSpider):
         if not re.fullmatch(r"\d+", sid):
             return {"list": []}
 
-        # 1. Try App video_detail/v1/ (with anonymous device rotation)
         title, pic, intro, remarks, raw_eps = "", "", "", "", []
         for attempt in range(3):
             if self._http_budget_exhausted():
@@ -1353,7 +1331,6 @@ class Spider(_BaseSpider):
             except Exception:
                 continue
 
-        # 2. Fallback to hongguoduanju.com SSR (/detail and /player)
         is_web_only = False
         if not raw_eps:
             for web_url in (f"{SITE}/detail?series_id={quote(sid)}", f"{SITE}/player/{quote(sid)}"):
@@ -1376,7 +1353,6 @@ class Spider(_BaseSpider):
             if not raw_eps:
                 return {"list": []}
 
-        # 3. Probe available resolutions (sorted highest to lowest)
         qualities = []
         if is_web_only:
             qualities = ["360P"]
@@ -1500,6 +1476,18 @@ class Spider(_BaseSpider):
                     return st
         return streams[0]
 
+    @staticmethod
+    def _stream_headers(ua: str, referer: str = "") -> dict:
+        hdr = {
+            "User-Agent": ua,
+            "Accept": "*/*",
+            "Accept-Encoding": "identity",
+            "Connection": "keep-alive",
+        }
+        if referer:
+            hdr["Referer"] = referer
+        return hdr
+
     def playerContent(self, flag, id, vipFlags=None):
         self._activate_media_cache(None)
         began = time.monotonic()
@@ -1511,7 +1499,6 @@ class Spider(_BaseSpider):
                 route = "external_proxy"
             else:
                 route = "direct"
-                # Logging must not call the Android bridge a second time or affect playback.
                 try:
                     if urlsplit(url).hostname in ("127.0.0.1", "localhost", "::1"):
                         route = "loopback_proxy"
@@ -1525,7 +1512,6 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _validated_public_url(info):
-        """Accept only a successful, current, public media URL on the known CDN."""
         if not isinstance(info, dict):
             return ""
         base = info.get("base_resp")
@@ -1534,7 +1520,7 @@ class Spider(_BaseSpider):
                 ("protectedPlayback", "protected_playback", "need_login", "need_pay", "is_drm", "drm", "is_encrypted")):
             return ""
         raw = info.get("main_url") or info.get("backup_url")
-        if not isinstance(raw, str) or not raw or len(raw) > 8192 or re.search(r"[\s\\]", raw):
+        if not isinstance(raw, str) or not raw or len(raw) > 8192 or re.search(r"[\s\]", raw):
             return ""
         try:
             parsed = urlsplit(raw)
@@ -1556,7 +1542,6 @@ class Spider(_BaseSpider):
     def _player_content(self, flag, id, vipFlags=None):
         raw_id = str(id or "")
         if raw_id.startswith("hg-cenc-v1:"):
-            # Handed off from native iOS/Android Openhongguo SDK with CENC keyHex
             _, vid, codec, key_hex, b64_url = raw_id.split(":", 4)
             media_url = base64.b64decode(b64_url).decode("utf-8")
             self._streams[vid] = {
@@ -1566,7 +1551,7 @@ class Spider(_BaseSpider):
                 "ua": "okhttp/4.12.0",
             }
             proxy_url = f"{self.getProxyUrl()}&vid={vid}&t={int(time.time())}"
-            return {"parse": 0, "url": proxy_url, "header": {}}
+            return {"parse": 0, "url": proxy_url, "header": self._stream_headers("okhttp/4.12.0")}
 
         parts = raw_id.split(":")
         sid = parts[0] if len(parts) > 1 else ""
@@ -1577,17 +1562,15 @@ class Spider(_BaseSpider):
             return {
                 "parse": 0,
                 "url": f"{SITE}/video/public/{vid}/360p.mp4",
-                "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"},
+                "header": self._stream_headers(WEB_UA, f"{SITE}/"),
             }
         if not re.fullmatch(r"\d+", vid):
             return {"parse": 0, "url": "", "msg": "無效的分集 ID"}
 
-        # 1. Optional self-hosted hongguo-web proxy
         if self._proxy_base:
             qs = urlencode({"vid": vid, "series_id": sid, "quality": quality})
-            return {"parse": 0, "url": f"{self._proxy_base}/api/play?{qs}", "header": {"User-Agent": WEB_UA}}
+            return {"parse": 0, "url": f"{self._proxy_base}/api/play?{qs}", "header": self._stream_headers(WEB_UA)}
 
-        # 2. Public web fallback when 360P is requested (or as fallback below)
         if quality.upper() == "360P":
             try:
                 r = self._http("POST",
@@ -1602,21 +1585,19 @@ class Spider(_BaseSpider):
                     play_url = self._validated_public_url(r.json())
                     if play_url:
                         return {"parse": 0, "url": play_url,
-                                "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"}}
+                                "header": self._stream_headers(WEB_UA, f"{SITE}/")}
                     return {"parse": 0, "url": "", "msg": "官網公開播放網址無效或已過期"}
             except Exception:
                 pass
 
-        # 3. App V5 + CENC localProxy
         try:
             stream = self._resolve_app_v5(vid, "1004", quality)
             if not stream["key"]:
-                return {"parse": 0, "url": stream["url"], "header": {"User-Agent": stream["ua"]}}
+                return {"parse": 0, "url": stream["url"], "header": self._stream_headers(stream["ua"])}
             self._streams[vid] = stream
             proxy_url = f"{self.getProxyUrl()}&vid={vid}&t={int(time.time())}"
-            return {"parse": 0, "url": proxy_url, "header": {}}
+            return {"parse": 0, "url": proxy_url, "header": self._stream_headers(stream["ua"])}
         except Exception as exc:
-            # 4. Web SSR preview token fallback for early free episodes
             if sid and ep_num > 0:
                 try:
                     data = self._router_data(f"{SITE}/detail?series_id={quote(sid)}")
@@ -1625,46 +1606,58 @@ class Spider(_BaseSpider):
                         return {
                             "parse": 0,
                             "url": f"{SITE}/video/public/{vids[ep_num - 1]}/360p.mp4",
-                            "header": {"User-Agent": WEB_UA, "Referer": f"{SITE}/"},
+                            "header": self._stream_headers(WEB_UA, f"{SITE}/"),
                         }
                 except Exception:
                     pass
             return {"parse": 0, "url": "", "msg": f"紅果解析失敗（{exc}）"}
 
     def _read_media_range(self, stream, start, end, timeout):
-        """Read only the requested bytes; reject wrong offsets instead of corrupting playback."""
         if start < 0 or end < start:
             raise ValueError("invalid media range")
         wanted = end - start + 1
-        with self._http("GET", stream["url"], headers={
-            "User-Agent": stream["ua"], "Range": f"bytes={start}-{end}",
-            "Accept-Encoding": "identity",
-        }, timeout=timeout, stream=True) as response:
-            response.raise_for_status()
-            if response.status_code == 206:
-                match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""), re.I)
-                if not match:
-                    raise ValueError("missing or invalid Content-Range")
-                first, last, total = map(int, match.groups())
-                if first != start or last != min(end, total - 1) or not first <= last < total:
-                    raise ValueError("upstream media range mismatch")
-                expected = last - first + 1
-            elif response.status_code == 200 and start == 0:
-                # Some origins ignore the initial range. Never read the whole movie to inspect it.
-                total = int(response.headers.get("Content-Length") or 0)
-                if total <= 0:
-                    raise ValueError("missing media length")
-                expected = min(wanted, total)
-            else:
-                raise ValueError("upstream did not honor media range")
-            result = bytearray()
-            for chunk in response.iter_content(chunk_size=min(64 * 1024, expected)):
-                result.extend(chunk[:expected - len(result)])
-                if len(result) == expected:
-                    break
-            if len(result) != expected:
-                raise ValueError("truncated media range")
-            return bytes(result), total
+        last_exc = None
+        for attempt in range(2):
+            try:
+                with self._http("GET", stream["url"], headers={
+                    "User-Agent": stream["ua"],
+                    "Range": f"bytes={start}-{end}",
+                    "Accept": "*/*",
+                    "Accept-Encoding": "identity",
+                    "Connection": "keep-alive",
+                }, timeout=timeout, stream=True) as response:
+                    response.raise_for_status()
+                    if response.status_code == 206:
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""), re.I)
+                        if not match:
+                            raise ValueError("missing or invalid Content-Range")
+                        first, last, total = map(int, match.groups())
+                        if first != start or last != min(end, total - 1) or not first <= last < total:
+                            raise ValueError("upstream media range mismatch")
+                        expected = last - first + 1
+                    elif response.status_code == 200 and start == 0:
+                        total = int(response.headers.get("Content-Length") or 0)
+                        if total <= 0:
+                            raise ValueError("missing media length")
+                        expected = min(wanted, total)
+                    else:
+                        raise ValueError("upstream did not honor media range")
+                    result = bytearray()
+                    for chunk in response.iter_content(chunk_size=min(128 * 1024, expected)):
+                        if not chunk:
+                            continue
+                        result.extend(chunk[:expected - len(result)])
+                        if len(result) == expected:
+                            break
+                    if len(result) != expected:
+                        raise ValueError("truncated media range")
+                    return bytes(result), total
+            except Exception as exc:
+                last_exc = exc
+                self._discard_http_session()
+                if attempt == 0:
+                    time.sleep(0.2)
+        raise last_exc
 
     def _activate_media_cache(self, stream):
         with self._media_cache_lock:
@@ -1700,14 +1693,13 @@ class Spider(_BaseSpider):
             data += ahead[2][offset:offset + end - next_start + 1]
         next_start = start + len(data)
         if next_start <= end:
-            remaining, actual_total = self._read_media_range(stream, next_start, end, 20)
+            remaining, actual_total = self._read_media_range(stream, next_start, end, 25)
             if actual_total != total:
                 raise ValueError("media length changed")
             data += remaining
         return data
 
     def _fill_ahead(self, stream, generation, first, total):
-        """Best effort, one worker, never hold the cache lock during a network call."""
         stop = min(first + READ_AHEAD_SIZE, total)
         position = first
         try:
@@ -1715,10 +1707,8 @@ class Spider(_BaseSpider):
                 with self._media_cache_lock:
                     if generation != self._cache_generation or self._cache_stream is not stream:
                         return
-                    # No new speculative request while foreground bytes are being obtained.
                     if self._foreground_reads:
                         return
-                    # A foreground read already went past this chunk. Do not duplicate it.
                     if self._last_media_end is not None and position <= self._last_media_end:
                         position = self._last_media_end + 1
                         continue
@@ -1731,7 +1721,6 @@ class Spider(_BaseSpider):
                         return
                     entry = self._fresh_ahead_locked(stream)
                     if entry is not None and entry[1] + len(entry[2]) == position:
-                        # Keep a contiguous rolling window, with a hard 4 MiB limit.
                         joined = entry[2] + data
                         trim = max(0, len(joined) - READ_AHEAD_SIZE)
                         self._ahead_range = (stream, entry[1] + trim, joined[trim:],
@@ -1740,11 +1729,9 @@ class Spider(_BaseSpider):
                         self._ahead_range = (stream, position, data, time.monotonic() + READ_AHEAD_TTL)
                 position = end + 1
         except Exception:
-            # A speculative miss never changes the foreground response or retries.
             return
         finally:
             session = getattr(self._http_local, "session", None)
-            # This worker owns its own session; release it when its batch ends.
             if session is not None and threading.current_thread() is self._ahead_worker:
                 session.close()
                 self._http_local.session = None
@@ -1758,7 +1745,6 @@ class Spider(_BaseSpider):
             previous = self._last_media_end
             if previous is not None and start != previous + 1:
                 if start <= previous and end >= previous:
-                    # Repeated/overlapping player reads need not discard the window.
                     self._last_media_end = max(previous, end)
                     return
                 self._cache_generation += 1
@@ -1770,7 +1756,6 @@ class Spider(_BaseSpider):
             self._sequential_reads += 1
             if previous is None and start != 0:
                 return
-            # The first response alone is not proof that playback is underway.
             if self._sequential_reads < READ_AHEAD_MIN_SEQUENTIAL or self._foreground_reads:
                 return
             if self._ahead_worker is not None and self._ahead_worker.is_alive():
@@ -1791,8 +1776,6 @@ class Spider(_BaseSpider):
             worker.start()
 
     def _segment_limit(self, stream, rng, cold):
-        # An explicit end remains subject to the previous 1 MiB cap. Only a zero-based
-        # open-ended startup request shrinks; warm growth requires bytes already in RAM.
         match = re.fullmatch(r"bytes=(\d+)-", rng.strip(), re.I)
         if not rng:
             start = 0
@@ -1810,7 +1793,6 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _requested_range(rng, total, limit=SEG_SIZE):
-        """Return a bounded inclusive byte interval; suffix lengths are not end offsets."""
         if not rng:
             return 0, min(limit - 1, total - 1)
         match = re.fullmatch(r"bytes=(\d*)-(\d*)", rng.strip(), re.I)
@@ -1828,7 +1810,6 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _initial_read_size(rng):
-        """Combine a zero-based first media request with the metadata read, within one segment."""
         if not rng:
             return STARTUP_SEG_SIZE
         match = re.fullmatch(r"bytes=0+-(\d*)", rng.strip(), re.I)
@@ -1855,7 +1836,7 @@ class Spider(_BaseSpider):
             self._foreground_reads += 1
         try:
             if cold:
-                head, total = self._read_media_range(stream, 0, self._initial_read_size(rng) - 1, 15)
+                head, total = self._read_media_range(stream, 0, self._initial_read_size(rng) - 1, 20)
                 initial = head
                 cur, moov_end = 0, None
                 while cur + 8 <= len(head):
@@ -1872,7 +1853,7 @@ class Spider(_BaseSpider):
                 if not moov_end:
                     raise ValueError("moov box not found in initial header")
                 if moov_end > len(head):
-                    extra, actual_total = self._read_media_range(stream, len(head), moov_end - 1, 15)
+                    extra, actual_total = self._read_media_range(stream, len(head), moov_end - 1, 20)
                     if actual_total != total:
                         raise ValueError("media length changed")
                     head += extra
@@ -1905,6 +1886,7 @@ class Spider(_BaseSpider):
                 "Content-Range": f"bytes {start}-{end}/{total}",
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(len(dec)),
+                "Connection": "keep-alive",
             }]
         except Exception as exc:
             if cold:

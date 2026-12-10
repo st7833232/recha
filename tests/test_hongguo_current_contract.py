@@ -125,6 +125,22 @@ class CurrentContractTests(unittest.TestCase):
         self.assertEqual(result["list"][1], old)
         self.assertTrue(rank.call_args.args[0].endswith("/rank/new-ai-drama?page=2"))
 
+    def test_verified_public_title_lookup_without_network(self):
+        sid = "7715716794266176537"
+        for query in ("實習教師之我把倒數班帶成傳奇6",
+                      "实习教师之我把倒数班带成传奇6",
+                      "實習教師之我把倒數班帶成傳奇第六季",
+                      "实习教师之我把倒数班带成传奇第6季",
+                      sid, "https://hongguoduanju.com/detail?series_id=" + sid):
+            with self.subTest(query=query), patch.object(self.spider, "_http") as request:
+                result = self.spider.searchContent(query, False, "1")
+                self.assertEqual(result["list"][0]["vod_id"], sid)
+                self.assertEqual(result["list"][0]["vod_remarks"], "全153集")
+                self.assertEqual(result["search_source"], "verified_public_metadata")
+                request.assert_not_called()
+        self.assertIsNone(self.spider._verified_public_title_search("实习教师之我把倒数班带成传奇5", 1))
+        self.assertEqual(self.spider.searchContent(sid, False, "2")["list"], [])
+
     def test_invalid_episode_does_not_make_network_request(self):
         with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:
             result = self.spider.playerContent("360P", "not-an-episode")

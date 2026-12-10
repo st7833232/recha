@@ -61,6 +61,42 @@ class CurrentContractTests(unittest.TestCase):
         with patch.object(self.spider, "_http", return_value=response):
             self.assertEqual(self.spider.searchContent("Example")["list"], [])
 
+    def test_season_title_normalizes_digits_without_confusing_other_seasons(self):
+        target = self.spider._season_title("春日来信（第５季）")
+        self.assertEqual(target, ("春日来信", 5, "季"))
+        self.assertTrue(self.spider._season_matches("春日来信第五季", target))
+        self.assertFalse(self.spider._season_matches("春日来信第一季", target))
+        self.assertFalse(self.spider._season_matches("春日来信第五部", target))
+        self.assertFalse(self.spider._season_matches("春日来信番外第五季", target))
+        self.assertEqual(self.spider._season_title("春日来信第十二部"), ("春日来信", 12, "部"))
+
+    def test_season_supplement_keeps_primary_cursor_and_promotes_target(self):
+        word = "春日来信第5季"
+        old = {"vod_id": "7345678901234567001", "vod_name": "春日来信第一季"}
+        wanted = {"vod_id": "7345678901234567005", "vod_name": "春日来信第五季"}
+        cursor = {"offset": 20, "general": False, "search_id": "primary"}
+        primary = {"page": 1, "pagecount": 2, "limit": 10, "total": 2,
+                   "list": [old], "search_source": "app"}
+        state = {"source": "app", "seen": {old["vod_id"]}, "pages": {1: primary},
+                 "cursors": {1: {}, 2: cursor}, "season_general": False}
+        self.spider._app_search_states[word] = state
+        with patch.object(self.spider, "_search_dispatch", return_value=primary), \
+             patch.object(self.spider, "_app_search_request", return_value=([old, wanted], None, True)) as request:
+            result = self.spider._search_season_supplement(word, 1, {})
+        self.assertEqual(result["list"], [wanted, old])
+        self.assertEqual(state["cursors"][2], cursor)
+        self.assertIn(wanted["vod_id"], state["seen"])
+        self.assertEqual(request.call_args.args[0], "春日来信第五季")
+
+    def test_season_supplement_does_not_retry_after_rejection(self):
+        word = "春日来信第5季"
+        primary = {"list": [], "search_source": "catalog", "msg": "APP_SEARCH_HTTP_403"}
+        self.spider._app_search_states[word] = {"source": "catalog"}
+        with patch.object(self.spider, "_search_dispatch", return_value=primary), \
+             patch.object(self.spider, "_app_search_request") as request:
+            self.assertEqual(self.spider._search_season_supplement(word, 1, {}), primary)
+        request.assert_not_called()
+
     def test_invalid_episode_does_not_make_network_request(self):
         with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:
             result = self.spider.playerContent("360P", "not-an-episode")

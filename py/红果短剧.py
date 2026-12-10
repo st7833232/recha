@@ -1460,6 +1460,7 @@ class Spider(_BaseSpider):
         ident = self._get_identity()
         general = bool(cursor.get("general"))
         offset = int(cursor.get("offset", 0))
+        now_ms = int(time.time() * 1000)
         values = {
             "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
             "channel": "update_64", "aid": "8662", "app_name": "novelread",
@@ -1475,13 +1476,13 @@ class Spider(_BaseSpider):
             "search_source": "1", "use_correct": "false", "use_lynx": "false",
             "user_is_login": "0", "bookshelf_search_plan": "4", "bookstore_tab": "16",
             "is_first_enter_search": "true" if offset == 0 else "false",
-            "ts": str(int(time.time())),
+            "ts": str(now_ms // 1000),
         }
         for key in ("passback", "search_id"):
             if cursor.get(key):
                 values[key] = cursor[key]
         url, headers = sign_v5(f"{READING_HOST}/reading/bookapi/search/tab/v", values, None,
-                               int(time.time() * 1000), 369, self._nonce, self._started_ms)
+                               now_ms, 369, self._nonce, self._started_ms)
         headers.update({"User-Agent": V5_UA, "Accept": "application/json",
                         "x-ss-dp": "8662", "lc": "101", "x-xs-from-web": "0"})
         response = self._http("GET", url, headers=headers, timeout=6, allow_redirects=False)
@@ -1544,7 +1545,8 @@ class Spider(_BaseSpider):
             state["seen"].update(item["vod_id"] for item in items)
             self._remember_search_catalog(items)
             result = {"page": page, "pagecount": page + int(next_cursor is not None),
-                      "limit": 10, "total": 0, "list": items, "search_source": "app"}
+                      "limit": 10, "total": len(state["seen"]) + int(next_cursor is not None),
+                      "list": items, "search_source": "app"}
             state["pages"][page] = result
             if next_cursor is not None:
                 state["cursors"][page + 1] = next_cursor
@@ -1561,7 +1563,10 @@ class Spider(_BaseSpider):
             if page != 1:
                 return dict(empty, msg="原生搜尋分頁失敗，請重試")
             state["source"] = "web"
-            return self._search_content(word, page, empty)
+            result = self._search_content(word, page, empty)
+            if result.get("search_source") == "catalog":
+                state["source"] = "catalog"
+            return result
 
     def _search_content(self, word, page, empty):
         # Public web search, then an independent bounded index of public category titles.

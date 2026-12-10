@@ -905,6 +905,7 @@ class Spider(_BaseSpider):
         self._public_cache = OrderedDict()
         self._search_catalog_lock = threading.Lock()
         self._search_catalog = OrderedDict()
+        self._search_metadata = OrderedDict()
         self._app_search_states = OrderedDict()
         self._app_search_lock = threading.RLock()
         self._proxy_base = ""
@@ -1643,6 +1644,73 @@ class Spider(_BaseSpider):
                      target[1], len(matches), len(merged))
         return output
 
+    def _remember_search_metadata(self, item):
+        if not isinstance(item, dict):
+            return
+        sid = str(item.get("vod_id") or "")
+        pic = self._clean_url(item.get("vod_pic"))
+        if not re.fullmatch(r"\d{6,30}", sid) or not pic.startswith(("https://", "http://")):
+            return
+        metadata = {"vod_pic": pic}
+        for key in ("vod_content", "vod_remarks"):
+            if item.get(key):
+                metadata[key] = item[key]
+        with self._search_catalog_lock:
+            self._search_metadata[sid] = (time.monotonic(), metadata)
+            self._search_metadata.move_to_end(sid)
+            while len(self._search_metadata) > 128:
+                self._search_metadata.popitem(last=False)
+
+    def _hydrate_verified_search(self, result, allow_fetch=True):
+        # Metadata only: never resolve media or episodes just to populate a search poster.
+        for row in result.get("list", []):
+            sid = str(row.get("vod_id") or "")
+            if row.get("vod_pic") or not re.fullmatch(r"\d{6,30}", sid):
+                continue
+            with self._search_catalog_lock:
+                cached = self._search_metadata.get(sid)
+                catalog = self._search_catalog.get(sid)
+            metadata = None
+            if cached is not None:
+                age = time.monotonic() - cached[0]
+                if age < (3600 if cached[1] else 60):
+                    metadata = cached[1]
+            if (metadata is None or not metadata) and catalog and time.monotonic() - catalog[0] < 600:
+                item = catalog[1]
+                if item.get("vod_pic"):
+                    self._remember_search_metadata(item)
+                    metadata = {key: item[key] for key in ("vod_pic", "vod_content", "vod_remarks") if item.get(key)}
+            if metadata is None and allow_fetch:
+                try:
+                    payload = self._with_http_budget(4, self._router_data, f"{SITE}/detail?series_id={quote(sid)}")
+                    loader = payload.get("loaderData") or {}
+                    sd = (loader.get("detail_page") or {}).get("seriesDetail") or {}
+                    returned_id = str(sd.get("series_id_str") or sd.get("series_id") or sd.get("seriesId") or sid)
+                    expected = self._search_normalize(row.get("vod_name"))
+                    actual = self._search_normalize(sd.get("series_name") or sd.get("series_title") or "")
+                    if returned_id != sid or not actual or actual != expected:
+                        raise ValueError("Public detail title or id mismatch")
+                    candidate = self._to_vod(dict(sd, series_id=sid))
+                    candidate["vod_pic"] = self._clean_url(sd.get("series_cover") or sd.get("cover_url") or sd.get("cover"))
+                    if not candidate["vod_pic"].startswith(("https://", "http://")):
+                        raise ValueError("Public detail poster unavailable")
+                    self._remember_search_metadata(candidate)
+                    metadata = {key: candidate[key] for key in ("vod_pic", "vod_content", "vod_remarks") if candidate.get(key)}
+                except Exception as exc:
+                    _LOG.warning("hongguo search poster hydration unavailable=%s", type(exc).__name__)
+                    with self._search_catalog_lock:
+                        # Do not overwrite a valid entry populated concurrently by detailContent.
+                        if not self._search_metadata.get(sid, (0, {}))[1]:
+                            self._search_metadata[sid] = (time.monotonic(), {})
+                            self._search_metadata.move_to_end(sid)
+                            while len(self._search_metadata) > 128:
+                                self._search_metadata.popitem(last=False)
+            if metadata:
+                for key, value in metadata.items():
+                    if not row.get(key):
+                        row[key] = value
+        return result
+
     def _verified_public_title_search(self, word, page):
         """Small, source-verified metadata index. No network or playback access implied."""
         # Official public detail, verified 2026-12-11:
@@ -1677,8 +1745,13 @@ class Spider(_BaseSpider):
         primary = list(result.get("list") or [])
         seen = {str(item.get("vod_id")) for item in primary if isinstance(item, dict)}
         extra = [item for item in verified["list"] if str(item["vod_id"]) not in seen]
+        indexed = {str(item["vod_id"]): item for item in verified["list"]}
+        primary = [dict(item, **{k: indexed[str(item.get("vod_id"))][k] for k in ("vod_pic", "vod_content")
+                                if not item.get(k) and indexed[str(item.get("vod_id"))].get(k)})
+                   if isinstance(item, dict) and str(item.get("vod_id")) in indexed else item
+                   for item in primary]
         if not extra:
-            return result
+            return dict(result, list=primary)
         merged = primary + extra
         output = dict(result, list=merged, total=max(len(merged), int(result.get("total") or 0)),
                       verified_public_supplement=len(extra))
@@ -1686,7 +1759,7 @@ class Spider(_BaseSpider):
         if state and state.get("source") == "app":
             state["seen"].update(str(item["vod_id"]) for item in extra)
             state["pages"][1] = output
-        _LOG.warning("hongguo search revision=public-index-v7 source=family supplemented=%d", len(extra))
+        _LOG.warning("hongguo search revision=public-index-v8 source=family supplemented=%d", len(extra))
         return output
 
     def searchContent(self, key, quick=False, pg="1"):
@@ -1699,11 +1772,11 @@ class Spider(_BaseSpider):
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
-        _LOG.warning("hongguo search revision=public-index-v7 invoked page=%d", page)
+        _LOG.warning("hongguo search revision=public-index-v8 invoked page=%d", page)
         verified = self._verified_public_title_search(word, page)
         if verified is not None and verified["search_source"] == "verified_public_metadata":
-            _LOG.warning("hongguo search revision=public-index-v7 source=verified_public_metadata rows=%d", len(verified["list"]))
-            return verified
+            _LOG.warning("hongguo search revision=public-index-v8 source=verified_public_metadata rows=%d", len(verified["list"]))
+            return self._hydrate_verified_search(verified)
         with self._app_search_lock:
             if verified is None:
                 return self._with_http_budget(24, self._search_season_supplement, word, page, empty)
@@ -1711,8 +1784,12 @@ class Spider(_BaseSpider):
                 # Keep the verified result responsive even when upstream search is slow.
                 result = self._with_http_budget(10, self._search_season_supplement, word, page, empty)
             except Exception as exc:
-                _LOG.warning("hongguo search revision=public-index-v7 family upstream failure=%s", type(exc).__name__)
+                _LOG.warning("hongguo search revision=public-index-v8 family upstream failure=%s", type(exc).__name__)
                 result = dict(empty, partial=True, msg="上游搜尋未完成；保留已核實劇集")
+            # Do not initiate another upstream request after an explicit rejection.
+            # Hydrate only the verified row; ordinary search rows retain their own metadata.
+            permitted = not result.get("msg") and result.get("search_source") != "catalog"
+            self._hydrate_verified_search(verified, allow_fetch=permitted)
             return self._merge_verified_family(word, result, verified)
 
     def _search_dispatch(self, word, page, empty):
@@ -1832,7 +1909,10 @@ class Spider(_BaseSpider):
         return self._catalog_search_fallback(word, page, empty, reason, allow_fetch)
 
     def detailContent(self, ids):
-        return self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)
+        result = self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)
+        for item in result.get("list", []):
+            self._remember_search_metadata(item)
+        return result
 
     def _detail_content(self, ids):
         sid = str(ids[0] if isinstance(ids, (list, tuple)) and ids else ids or "").strip()

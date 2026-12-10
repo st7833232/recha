@@ -141,6 +141,33 @@ class CurrentContractTests(unittest.TestCase):
         self.assertIsNone(self.spider._verified_public_title_search("实习教师之我把倒数班带成传奇5", 1))
         self.assertEqual(self.spider.searchContent(sid, False, "2")["list"], [])
 
+    def test_verified_family_and_partial_titles_keep_upstream_results(self):
+        sid = "7715716794266176537"
+        first = {"vod_id": "123456789", "vod_name": "实习教师之我把倒数班带成传奇"}
+        primary = {"page": 1, "pagecount": 3, "total": 30, "limit": 10, "list": [first]}
+        for query in ("實習教師之我把倒數班帶成傳奇", "实习教师之我把倒数班带成传奇",
+                      "實習教師", "倒數班", "帶成傳奇", "倒数班带成传奇6", "傳奇第六季"):
+            with self.subTest(query=query), patch.object(self.spider, "_search_season_supplement", return_value=primary):
+                result = self.spider.searchContent(query, False, "1")
+                self.assertEqual([row["vod_id"] for row in result["list"]], [first["vod_id"], sid])
+                self.assertEqual(result["pagecount"], 3)
+                self.assertEqual(result["total"], 30)
+        for query in ("倒數班5", "實習教師第五季", "第六季", "6", "教師2026", "不相關"):
+            with self.subTest(query=query):
+                self.assertIsNone(self.spider._verified_public_title_search(query, 1))
+        self.assertIsNone(self.spider._verified_public_title_search("倒數班", 2))
+
+    def test_verified_fragment_survives_upstream_failure_and_deduplicates(self):
+        sid = "7715716794266176537"
+        with patch.object(self.spider, "_search_season_supplement", side_effect=TimeoutError):
+            result = self.spider.searchContent("倒數班", False, "1")
+        self.assertEqual([row["vod_id"] for row in result["list"]], [sid])
+        existing = {"vod_id": sid, "vod_name": "实习教师之我把倒数班带成传奇6", "vod_pic": "https://example.invalid/cover.jpg"}
+        primary = {"page": 1, "pagecount": 2, "total": 2, "limit": 10, "list": [existing]}
+        with patch.object(self.spider, "_search_season_supplement", return_value=primary):
+            result = self.spider.searchContent("倒數班", False, "1")
+        self.assertEqual(result["list"], [existing])
+
     def test_invalid_episode_does_not_make_network_request(self):
         with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:
             result = self.spider.playerContent("360P", "not-an-episode")

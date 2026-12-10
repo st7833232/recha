@@ -97,6 +97,34 @@ class CurrentContractTests(unittest.TestCase):
             self.assertEqual(self.spider._search_season_supplement(word, 1, {}), primary)
         request.assert_not_called()
 
+    def test_numeric_season_title_alias_and_year_guard(self):
+        base = "实习教师之我把倒数班带成传奇"
+        target = self.spider._season_title(base + "6")
+        self.assertEqual(target, (base, 6, "季"))
+        self.assertTrue(self.spider._season_matches(base + "第六季", target))
+        self.assertFalse(self.spider._season_matches(base + "第五季", target))
+        self.assertIsNone(self.spider._season_title("校园故事2026"))
+        self.assertIsNone(self.spider._season_title("12345"))
+
+    def test_numeric_season_rank_supplement_matches_verified_series_id(self):
+        base = "实习教师之我把倒数班带成传奇"
+        word = base + "6"
+        old = {"vod_id": "7685272666986515480", "vod_name": base}
+        primary = {"page": 1, "pagecount": 1, "total": 1, "list": [old]}
+        self.spider._app_search_states[word] = {"source": "web"}
+        fixture = {"loaderData": {"rank": {"rankList": [
+            {"series_id": "7715716794266176537", "series_title": word, "episode_cnt": 153}
+        ]}}}
+        with patch.object(self.spider, "_search_dispatch", return_value=primary), \
+             patch.object(self.spider, "_router_data", side_effect=[
+                 {"loaderData": {"rank": {"rankList": [{"series_id": old["vod_id"], "series_title": base}]}}},
+                 fixture]) as rank:
+            result = self.spider._search_season_supplement(word, 1, {})
+        self.assertEqual(result["list"][0]["vod_id"], "7715716794266176537")
+        self.assertEqual(result["list"][0]["vod_remarks"], "全153集")
+        self.assertEqual(result["list"][1], old)
+        self.assertTrue(rank.call_args.args[0].endswith("/rank/new-ai-drama?page=2"))
+
     def test_invalid_episode_does_not_make_network_request(self):
         with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:
             result = self.spider.playerContent("360P", "not-an-episode")

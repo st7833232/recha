@@ -132,7 +132,8 @@ class CurrentContractTests(unittest.TestCase):
                       "實習教師之我把倒數班帶成傳奇第六季",
                       "实习教师之我把倒数班带成传奇第6季",
                       sid, "https://hongguoduanju.com/detail?series_id=" + sid):
-            with self.subTest(query=query), patch.object(self.spider, "_http") as request:
+            with self.subTest(query=query), patch.object(self.spider, "_http") as request, \
+                 patch.object(self.spider, "_router_data", return_value={}):
                 result = self.spider.searchContent(query, False, "1")
                 self.assertEqual(result["list"][0]["vod_id"], sid)
                 self.assertEqual(result["list"][0]["vod_remarks"], "全153集")
@@ -147,7 +148,8 @@ class CurrentContractTests(unittest.TestCase):
         primary = {"page": 1, "pagecount": 3, "total": 30, "limit": 10, "list": [first]}
         for query in ("實習教師之我把倒數班帶成傳奇", "实习教师之我把倒数班带成传奇",
                       "實習教師", "倒數班", "帶成傳奇", "倒数班带成传奇6", "傳奇第六季"):
-            with self.subTest(query=query), patch.object(self.spider, "_search_season_supplement", return_value=primary):
+            with self.subTest(query=query), patch.object(self.spider, "_search_season_supplement", return_value=primary), \
+                 patch.object(self.spider, "_router_data", return_value={}):
                 result = self.spider.searchContent(query, False, "1")
                 self.assertEqual([row["vod_id"] for row in result["list"]], [first["vod_id"], sid])
                 self.assertEqual(result["pagecount"], 3)
@@ -164,9 +166,37 @@ class CurrentContractTests(unittest.TestCase):
         self.assertEqual([row["vod_id"] for row in result["list"]], [sid])
         existing = {"vod_id": sid, "vod_name": "实习教师之我把倒数班带成传奇6", "vod_pic": "https://example.invalid/cover.jpg"}
         primary = {"page": 1, "pagecount": 2, "total": 2, "limit": 10, "list": [existing]}
-        with patch.object(self.spider, "_search_season_supplement", return_value=primary):
+        with patch.object(self.spider, "_search_season_supplement", return_value=primary), \
+             patch.object(self.spider, "_router_data", return_value={}):
             result = self.spider.searchContent("倒數班", False, "1")
         self.assertEqual(result["list"], [existing])
+
+    def test_verified_search_poster_from_public_detail_and_cached(self):
+        sid = "7715716794266176537"
+        title = "实习教师之我把倒数班带成传奇6"
+        cover = "https://example.invalid/season6.jpg"
+        fixture = {"loaderData": {"detail_page": {"seriesDetail": {
+            "series_id": sid, "series_name": title, "series_cover": cover,
+            "series_intro": "简介", "episode_cnt": 153}}}}
+        with patch.object(self.spider, "_router_data", return_value=fixture) as router, \
+             patch.object(self.spider, "_resolve_app_v5_list") as media:
+            first = self.spider.searchContent(title)
+            second = self.spider.searchContent(sid)
+            self.assertEqual(first["list"][0]["vod_pic"], cover)
+            self.assertEqual(second["list"][0]["vod_content"], "简介")
+            router.assert_called_once_with(module.SITE + "/detail?series_id=" + sid)
+            media.assert_not_called()
+
+    def test_detail_poster_is_reused_when_search_metadata_missing(self):
+        sid = "7715716794266176537"
+        item = {"vod_id": sid, "vod_name": "实习教师之我把倒数班带成传奇6",
+                "vod_pic": "https://example.invalid/detail.jpg", "vod_content": "简介"}
+        with patch.object(self.spider, "_detail_content", return_value={"list": [item]}):
+            self.spider.detailContent([sid])
+        with patch.object(self.spider, "_router_data") as router:
+            result = self.spider.searchContent(sid)
+        self.assertEqual(result["list"][0]["vod_pic"], item["vod_pic"])
+        router.assert_not_called()
 
     def test_invalid_episode_does_not_make_network_request(self):
         with patch.object(self.spider, "_http") as request, patch.object(self.spider, "_resolve_app_v5") as resolve:

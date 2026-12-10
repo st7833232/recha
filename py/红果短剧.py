@@ -903,6 +903,8 @@ class Spider(_BaseSpider):
         self._public_cache = OrderedDict()
         self._search_catalog_lock = threading.Lock()
         self._search_catalog = OrderedDict()
+        self._app_search_states = OrderedDict()
+        self._app_search_lock = threading.RLock()
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
@@ -1389,6 +1391,107 @@ class Spider(_BaseSpider):
                 "list": items, "search_source": "catalog", "partial": True,
                 "msg": reason + "；僅搜尋公開分類索引，非完整劇庫"}
 
+    @staticmethod
+    def _app_search_parse(payload, cursor):
+        from html import unescape
+        if not isinstance(payload, dict):
+            raise ValueError("APP_SEARCH_INVALID")
+        if str(payload.get("code", 0)) != "0":
+            raise PermissionError("APP_SEARCH_BUSINESS_REJECTED")
+        tabs = payload.get("search_tabs")
+        if not isinstance(tabs, list):
+            data = payload.get("data")
+            tabs = data.get("search_tabs") if isinstance(data, dict) else None
+        if not isinstance(tabs, list):
+            raise ValueError("APP_SEARCH_SCHEMA")
+        general = bool(cursor.get("general"))
+        tab_type = "11" if general else "29"
+        titles = ("综合",) if general else ("剧集", "短剧")
+        tabs = [tab for tab in tabs if isinstance(tab, dict)]
+        tab = next((tab for tab in tabs if str(tab.get("tab_type")) == tab_type), None)
+        if tab is None:
+            tab = next((tab for tab in tabs if tab.get("title") in titles), None)
+        if tab is None:
+            return [], None, False
+        items, seen = [], set()
+        rows = tab.get("data")
+        if not isinstance(rows, list):
+            rows = []
+        for cell in rows:
+            if not isinstance(cell, dict) or not isinstance(cell.get("video_data"), list):
+                continue
+            for video in cell["video_data"]:
+                if not isinstance(video, dict) or video.get("disable_play") is True:
+                    continue
+                detail = video.get("video_detail")
+                detail = detail if isinstance(detail, dict) else {}
+                sid = str(detail.get("series_id_str") or video.get("series_id_str") or
+                          video.get("series_id") or detail.get("series_id") or "").strip()
+                title = unescape(re.sub(r"<[^>]*>", "", str(detail.get("series_title") or video.get("title") or ""))).strip()
+                if not re.fullmatch(r"\d{10,30}", sid) or sid in seen or not title:
+                    continue
+                seen.add(sid)
+                cover = str(detail.get("series_cover") or video.get("cover") or "").replace("\\/", "/").replace("\\u0026", "&")
+                if not cover.startswith(("https://", "http://")):
+                    cover = ""
+                try:
+                    count = max(0, int(detail.get("episode_cnt") or video.get("episode_cnt") or 0))
+                except (ValueError, TypeError):
+                    count = 0
+                items.append({"vod_id": sid, "vod_name": title, "vod_pic": cover,
+                              "vod_remarks": f"全{count}集" if count else "",
+                              "vod_content": str(detail.get("series_intro") or video.get("series_intro") or ""),
+                              "vod_total": count})
+        more = tab.get("has_more") is True
+        if not more:
+            return items, None, True
+        try:
+            offset = int(tab.get("next_offset"))
+        except (ValueError, TypeError):
+            raise ValueError("APP_SEARCH_CURSOR_INVALID")
+        if offset <= int(cursor.get("offset", 0)):
+            raise ValueError("APP_SEARCH_CURSOR_STALLED")
+        return items, {"offset": offset, "passback": str(tab.get("passback") or ""),
+                       "search_id": str(tab.get("search_id") or ""), "general": general}, True
+
+    def _app_search_request(self, word, cursor):
+        # Search metadata only. Reuse this project's existing guest and V5 signer.
+        # THLRedGuo's build-injected signing profile is not present in its public source.
+        ident = self._get_identity()
+        general = bool(cursor.get("general"))
+        offset = int(cursor.get("offset", 0))
+        values = {
+            "device_platform": "android", "os": "android", "ssmix": "a", "cdid": ident["cdid"],
+            "channel": "update_64", "aid": "8662", "app_name": "novelread",
+            "version_code": "74332", "version_name": "7.4.3.32",
+            "manifest_version_code": "74332", "update_version_code": "74332",
+            "resolution": "1280*2772", "dpi": "520", "device_type": "25053RT47C",
+            "device_brand": "Redmi", "language": "zh", "os_api": "36", "os_version": "16",
+            "ac": "wifi", "host_abi": "arm64-v8a", "dragon_device_type": "phone",
+            "pv_player": "74332", "compliance_status": "0",
+            "iid": ident["iid"], "device_id": ident["device_id"],
+            "query": word, "count": "0", "offset": str(offset),
+            "tab_type": "11" if general else "29", "tab_name": "" if general else "feed",
+            "search_source": "1", "use_correct": "false", "use_lynx": "false",
+            "user_is_login": "0", "bookshelf_search_plan": "4", "bookstore_tab": "16",
+            "is_first_enter_search": "true" if offset == 0 else "false",
+            "ts": str(int(time.time())),
+        }
+        for key in ("passback", "search_id"):
+            if cursor.get(key):
+                values[key] = cursor[key]
+        url, headers = sign_v5(f"{READING_HOST}/reading/bookapi/search/tab/v", values, None,
+                               int(time.time() * 1000), 369, self._nonce, self._started_ms)
+        headers.update({"User-Agent": V5_UA, "Accept": "application/json",
+                        "x-ss-dp": "8662", "lc": "101", "x-xs-from-web": "0"})
+        response = self._http("GET", url, headers=headers, timeout=6, allow_redirects=False)
+        status = response.status_code
+        _LOG.warning("hongguo search revision=app-v4 tab=%s HTTP=%d", values["tab_type"], status)
+        if status in (401, 403, 429) or 300 <= status < 400:
+            raise PermissionError("APP_SEARCH_HTTP_" + str(status))
+        response.raise_for_status()
+        return self._app_search_parse(response.json(), cursor)
+
     def searchContent(self, key, quick=False, pg="1"):
         import unicodedata
         try:
@@ -1399,8 +1502,66 @@ class Spider(_BaseSpider):
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
-        _LOG.warning("hongguo search revision=catalog-v3 invoked page=%d", page)
-        return self._with_http_budget(18, self._search_content, word, page, empty)
+        _LOG.warning("hongguo search revision=app-v4 invoked page=%d", page)
+        with self._app_search_lock:
+            return self._with_http_budget(24, self._search_dispatch, word, page, empty)
+
+    def _search_dispatch(self, word, page, empty):
+        now = time.monotonic()
+        state = self._app_search_states.get(word)
+        if state is None or now - state["updated"] > 900 or page == 1:
+            if page != 1:
+                return dict(empty, msg="搜尋分頁已過期，請重新搜尋")
+            state = {"updated": now, "source": "app", "cursors": {1: {}}, "pages": {}, "seen": set()}
+            self._app_search_states[word] = state
+        self._app_search_states.move_to_end(word)
+        while len(self._app_search_states) > 8:
+            self._app_search_states.popitem(last=False)
+        state["updated"] = now
+        if state["source"] == "web":
+            return self._search_content(word, page, empty)
+        if state["source"] == "catalog":
+            return self._catalog_search_fallback(word, page, empty, "公開分類索引", False)
+        if page in state["pages"]:
+            return state["pages"][page]
+        cursor = state["cursors"].get(page)
+        if cursor is None:
+            return dict(empty, msg="搜尋分頁已結束或游標不存在")
+        try:
+            # Reserve time for the existing public-web path on technical failure.
+            items, next_cursor, found = self._with_http_budget(12, self._app_search_request, word, cursor)
+            if page == 1 and not items and not cursor.get("general"):
+                if not self._http_budget_exhausted():
+                    fallback = {"general": True}
+                    other_items, other_cursor, other_found = self._with_http_budget(5, self._app_search_request, word, fallback)
+                    if other_items or (other_found and not found):
+                        items, next_cursor, found = other_items, other_cursor, other_found
+            if not found:
+                raise ValueError("APP_SEARCH_TAB_MISSING")
+            if not items and page == 1:
+                raise ValueError("APP_SEARCH_EMPTY")
+            items = [item for item in items if item["vod_id"] not in state["seen"]]
+            state["seen"].update(item["vod_id"] for item in items)
+            self._remember_search_catalog(items)
+            result = {"page": page, "pagecount": page + int(next_cursor is not None),
+                      "limit": 10, "total": 0, "list": items, "search_source": "app"}
+            state["pages"][page] = result
+            if next_cursor is not None:
+                state["cursors"][page + 1] = next_cursor
+            _LOG.warning("hongguo search revision=app-v4 source=app page=%d rows=%d", page, len(items))
+            return result
+        except PermissionError as exc:
+            _LOG.warning("hongguo search revision=app-v4 rejected=%s", str(exc))
+            if page == 1:
+                state["source"] = "catalog"
+                return self._catalog_search_fallback(word, page, empty, str(exc), False)
+            return dict(empty, msg=str(exc))
+        except Exception as exc:
+            _LOG.warning("hongguo search revision=app-v4 technical failure=%s", type(exc).__name__)
+            if page != 1:
+                return dict(empty, msg="原生搜尋分頁失敗，請重試")
+            state["source"] = "web"
+            return self._search_content(word, page, empty)
 
     def _search_content(self, word, page, empty):
         # Public web search, then an independent bounded index of public category titles.

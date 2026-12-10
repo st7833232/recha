@@ -114,6 +114,8 @@ CONTENT_TYPES = [
     ("rank:hot-drama", "熱播榜"),
     ("rank:hot-real-drama", "真人榜"),
     ("rank:hot-comic-drama", "漫劇榜"),
+    ("rank:new-ai-drama", "AI新劇榜"),
+    ("rank:new-drama", "新劇榜"),
 ]
 
 CATEGORY_FILTERS = [
@@ -1495,12 +1497,15 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _season_title(value):
-        """Recognize a trailing explicit season/part, never infer one from a bare title."""
+        """Recognize explicit seasons and cautious CJK title + numeric suffix aliases."""
         import unicodedata
         value = unicodedata.normalize("NFKC", str(value or "")).strip()
         match = re.fullmatch(r"(.+?)\s*[\(\[【]?\s*第\s*([0-9]{1,2}|[零〇一二两兩三四五六七八九十]{1,3})\s*([季部])\s*[\)\]】]?", value)
         if not match:
-            return None
+            numeric = re.fullmatch(r"(.{3,}?[^\d\s])\s*([1-9][0-9]?)", value)
+            if not numeric or not re.search(r"[\u3400-\u9fff]", numeric.group(1)):
+                return None
+            return (numeric.group(1).strip(), int(numeric.group(2)), "季")
         base, raw, unit = match.groups()
         base = base.strip(" \t-_:：·")
         if not base:
@@ -1532,10 +1537,48 @@ class Spider(_BaseSpider):
             ("" if number < 20 else digits[number // 10]) + "十" +
             (digits[number % 10] if number % 10 else ""))
         candidates = [f"{base}第{number}{unit}", f"{base}第{chinese}{unit}"]
+        if unit == "季" and self._search_normalize(word) != self._search_normalize(f"{base}{number}"):
+            candidates.append(f"{base}{number}")
         normalized = self._search_normalize(word)
         # Reserve the second request for the series' base title.
-        variant = next((q for q in candidates if self._search_normalize(q) != normalized), None)
-        return ([variant] if variant else []) + [base]
+        variants = [q for q in candidates if self._search_normalize(q) != normalized]
+        # Explicit seasons prefer the Arabic/Chinese alternate; numeric suffixes also use the base title.
+        return variants[:1] + [base]
+
+    def _season_rank_candidates(self, target):
+        # The public new-release charts contain titles that may not yet be indexed by search.
+        # At most two pages, only after a successful search, never after an explicit rejection.
+        for route, page in (("new-ai-drama", 1), ("new-ai-drama", 2)):
+            remaining = self._remaining_http_budget()
+            if remaining is not None and remaining < 1:
+                break
+            suffix = f"?page={page}" if page > 1 else ""
+            try:
+                payload = self._with_http_budget(2.5, self._router_data, f"{SITE}/rank/{route}{suffix}")
+                loader = payload.get("loaderData", {})
+                rank_list = None
+                for value in loader.values():
+                    if not isinstance(value, dict):
+                        continue
+                    content = value.get("content")
+                    content = content if isinstance(content, dict) else value
+                    if isinstance(content.get("rankList"), list):
+                        rank_list = content["rankList"]
+                        break
+                if rank_list is None:
+                    break
+                rows = [self._to_vod(row) for row in rank_list if isinstance(row, dict)]
+                self._remember_search_catalog(rows)
+                matches = [row for row in rows if re.fullmatch(r"\d{6,}", str(row.get("vod_id") or ""))
+                           and self._season_matches(row.get("vod_name"), target)]
+                if matches:
+                    return matches
+                if not rows:
+                    break
+            except Exception as exc:
+                _LOG.warning("hongguo new release supplement stopped=%s", type(exc).__name__)
+                break
+        return []
 
     def _search_season_supplement(self, word, page, empty):
         result = self._search_dispatch(word, page, empty)
@@ -1552,6 +1595,12 @@ class Spider(_BaseSpider):
         # Never restart a rejected request or overwrite a valid primary cursor.
         matches = [item for item in primary if self._season_matches(item.get("vod_name"), target)]
         seen = {str(item.get("vod_id")) for item in primary}
+        if not matches and self._search_normalize(word) == self._search_normalize(f"{target[0]}{target[1]}"):
+            for item in self._season_rank_candidates(target):
+                sid = str(item.get("vod_id") or "")
+                if sid and sid not in seen:
+                    seen.add(sid)
+                    matches.append(item)
         if not matches:
             for query in self._season_queries(word, target):
                 remaining = self._remaining_http_budget()
@@ -1699,7 +1748,7 @@ class Spider(_BaseSpider):
                     self._remember_search_catalog(result["list"])
                     _LOG.warning("hongguo search revision=catalog-v3 source=web page=%d rows=%d",
                                  page, len(result["list"]))
-                    if result["list"] or page > 1:
+                    if result["list"] or page > 1 or self._season_title(word):
                         return result
                     reason = "官網搜尋無結果"
                     break

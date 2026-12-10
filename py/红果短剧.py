@@ -1249,47 +1249,48 @@ class Spider(_BaseSpider):
 
     @staticmethod
     def _search_payload(payload):
-        # Only inspect search containers, never unrelated recommendation pools.
         if not isinstance(payload, dict):
             raise ValueError("search response is not an object")
+        code = payload.get("code")
+        if code not in (None, 0, "0", 200, "200"):
+            # Do not treat explicit upstream refusal or validation errors as no results.
+            raise ValueError("search upstream code=" + str(code)[:80])
         queue = [(payload, 0)]
-        empty = None
         while queue:
             node, depth = queue.pop(0)
             for name in ("searchList", "search_list"):
                 rows = node.get(name)
                 if isinstance(rows, list):
-                    if rows:
-                        return rows, node
-                    if empty is None:
-                        empty = (rows, node)
-            if depth < 5:
-                for name, child in node.items():
-                    if isinstance(child, dict) and (
-                        name in ("data", "result", "content", "loaderData", "searchData", "searchResult", "search_result")
-                        or "search" in name.lower()
-                    ):
+                    return rows, node
+            if depth < 4:
+                for name in ("data", "result", "content", "searchData", "searchResult"):
+                    child = node.get(name)
+                    if isinstance(child, dict):
                         queue.append((child, depth + 1))
-        if empty is not None:
-            return empty
         raise ValueError("unrecognized search response")
 
     def _search_items(self, rows):
+        from html import unescape
         items, seen = [], set()
         for row in rows:
             if not isinstance(row, dict):
                 continue
             src = row.get("video_data")
             if isinstance(src, list):
-                src = next((x for x in src if isinstance(x, dict)), None)
-            if isinstance(src, dict):
-                row = dict(row, video_data=src)
-            try:
-                item = self._to_vod(row)
-            except (TypeError, ValueError, AttributeError):
+                src = next((x for x in src if isinstance(x, dict) and x), None)
+            src = src if isinstance(src, dict) and src else row
+            sid = str(src.get("series_id") or src.get("seriesId") or row.get("series_id")
+                      or row.get("keyword") or "").strip()
+            if not re.fullmatch(r"\d{6,}", sid) or sid in seen:
                 continue
-            sid = item["vod_id"]
-            if not sid or not item["vod_name"] or sid in seen:
+            title = unescape(str(src.get("series_name") or src.get("series_title")
+                                 or row.get("name") or src.get("title") or "").strip())
+            if not title:
+                continue
+            normalized = dict(src, series_id=sid, series_name=title)
+            try:
+                item = self._to_vod(dict(row, video_data=normalized))
+            except (TypeError, ValueError, AttributeError):
                 continue
             seen.add(sid)
             items.append(item)
@@ -1304,6 +1305,9 @@ class Spider(_BaseSpider):
 
     def _search_result(self, payload, page):
         rows, meta = self._search_payload(payload)
+        actual_page = self._search_number(meta.get("pageNum", payload.get("pageNum")), page)
+        if actual_page != page:
+            raise ValueError("search page mismatch")
         items = self._search_items(rows)
         if rows and not items:
             raise ValueError("nonempty search list has no recognized dramas")
@@ -1311,63 +1315,62 @@ class Spider(_BaseSpider):
         more = more is True or str(more).lower() in ("1", "true")
         pages = meta.get("totalPages", meta.get("total_pages", payload.get("totalPages")))
         total = meta.get("totalCount", meta.get("total_count", payload.get("totalCount")))
-        return {"page": page, "pagecount": max(page, self._search_number(pages, page + int(more))),
+        return {"page": page, "pagecount": max(page + int(more), self._search_number(pages, page)),
                 "limit": 10, "total": self._search_number(total, len(items)), "list": items}
 
     def searchContent(self, key, quick=False, pg="1"):
+        import unicodedata
         try:
             page = max(1, int(pg or 1))
         except (ValueError, TypeError):
             page = 1
-        word = str(key or "").strip()[:80]
+        word = unicodedata.normalize("NFKC", str(key or "")).strip()[:80]
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
         return self._with_http_budget(18, self._search_content, word, page, empty)
 
     def _search_content(self, word, page, empty):
-        # Public web search only; keep the existing playback and signing paths untouched.
-        # See jackotom/hongguo-drama release-3.4 and N3urda/hongguoTV issue #48.
-        referer = f"{SITE}/search/{quote(word, safe='')}"
-        params = {"query": word, "page": str(page)}
-        headers = {"User-Agent": WEB_UA, "Accept": "application/json, text/plain, */*",
-                   "Accept-Language": "zh-CN,zh;q=0.9", "Referer": referer}
+        # Match the public website request documented by jackotom/hongguo-drama:
+        # src/native/hongguo-search.js. No account cookies or private App API.
+        # The HTML search page is a client-rendered shell, not a second data source.
+        params = {"aid": "8662", "query": word, "page": str(page)}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": f"{SITE}/",
+            "Connection": "close",
+        }
         for attempt in range(2):
             try:
                 r = self._http("GET", f"{SITE}/api/search/result", params=params,
-                               headers=headers, timeout=6)
-                if r.status_code in (401, 403, 429):
-                    _LOG.warning("hongguo search API status=%s; stopping requests", r.status_code)
-                    return empty
-                r.raise_for_status()
-                result = self._search_result(r.json(), page)
-                if result["list"] or page > 1:
+                               headers=headers, timeout=8, allow_redirects=False)
+                status = r.status_code
+                if status == 200:
+                    result = self._search_result(r.json(), page)
+                    _LOG.warning("hongguo search revision=public-aid-v2 page=%d rows=%d total=%d",
+                                 page, len(result["list"]), result["total"])
                     return result
-                # A genuinely empty first page may also reflect a changed response shape.
-                break
-            except requests.exceptions.HTTPError as exc:
-                status = exc.response.status_code if exc.response is not None else 0
-                _LOG.warning("hongguo search API attempt=%d status=%s", attempt + 1, status)
-                if status not in (500, 502, 503, 504):
-                    break
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-                _LOG.warning("hongguo search API attempt=%d network failure", attempt + 1)
+                _LOG.warning("hongguo search revision=public-aid-v2 page=%d HTTP=%d",
+                             page, status)
+                if status not in (408, 500, 502, 503, 504):
+                    return dict(empty, msg="紅果搜尋 HTTP " + str(status))
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                _LOG.warning("hongguo search revision=public-aid-v2 attempt=%d network=%s",
+                             attempt + 1, type(exc).__name__)
+            except (ValueError, TypeError, AttributeError) as exc:
+                _LOG.warning("hongguo search revision=public-aid-v2 invalid response: %s",
+                             str(exc)[:150])
+                return dict(empty, msg="紅果搜尋回應異常")
             except Exception as exc:
-                _LOG.warning("hongguo search API invalid response type=%s", type(exc).__name__)
+                _LOG.warning("hongguo search revision=public-aid-v2 error=%s", type(exc).__name__)
+                return dict(empty, msg="紅果搜尋失敗")
+            if attempt == 0 and not self._http_budget_exhausted():
+                time.sleep(0.2)
+            else:
                 break
-            if self._http_budget_exhausted():
-                return empty
-        # SSR may be a client-only shell; only use actual search data when present.
-        if page == 1 and not self._http_budget_exhausted():
-            try:
-                data = self._router_data(referer)
-                result = self._search_result(data, page)
-                if result["list"]:
-                    _LOG.info("hongguo search SSR fallback succeeded")
-                    return result
-            except Exception as exc:
-                _LOG.warning("hongguo search SSR unavailable type=%s", type(exc).__name__)
-        return empty
+        return dict(empty, msg="紅果搜尋連線失敗或逾時")
 
     def detailContent(self, ids):
         return self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)

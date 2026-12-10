@@ -1655,13 +1655,33 @@ class Spider(_BaseSpider):
         normalized = self._search_normalize(word)
         exact_reference = str(word).strip() in (
             sid, f"{SITE}/detail?series_id={sid}", f"{SITE}/player/{sid}")
-        if normalized not in aliases and not exact_reference:
+        family = normalized in {self._search_normalize(base) for base in bases}
+        if family and page != 1:
+            return None  # The base-title query keeps normal upstream pagination.
+        if normalized not in aliases and not exact_reference and not family:
             return None
         rows = [{"vod_id": sid, "vod_name": title, "vod_pic": "",
                  "vod_remarks": "全153集", "vod_content": "",
                  "vod_total": 153}] if page == 1 else []
         return {"page": page, "pagecount": 1, "limit": 10, "total": 1,
-                "list": rows, "search_source": "verified_public_metadata"}
+                "list": rows, "search_source": "verified_public_family" if family else "verified_public_metadata"}
+
+    def _merge_verified_family(self, word, result, verified):
+        # Preserve upstream seasons, their richer metadata and pagination.
+        primary = list(result.get("list") or [])
+        seen = {str(item.get("vod_id")) for item in primary if isinstance(item, dict)}
+        extra = [item for item in verified["list"] if str(item["vod_id"]) not in seen]
+        if not extra:
+            return result
+        merged = primary + extra
+        output = dict(result, list=merged, total=max(len(merged), int(result.get("total") or 0)),
+                      verified_public_supplement=len(extra))
+        state = self._app_search_states.get(word)
+        if state and state.get("source") == "app":
+            state["seen"].update(str(item["vod_id"]) for item in extra)
+            state["pages"][1] = output
+        _LOG.warning("hongguo search revision=public-index-v6 source=family supplemented=%d", len(extra))
+        return output
 
     def searchContent(self, key, quick=False, pg="1"):
         import unicodedata
@@ -1673,13 +1693,20 @@ class Spider(_BaseSpider):
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
-        _LOG.warning("hongguo search revision=public-index-v5 invoked page=%d", page)
+        _LOG.warning("hongguo search revision=public-index-v6 invoked page=%d", page)
         verified = self._verified_public_title_search(word, page)
-        if verified is not None:
-            _LOG.warning("hongguo search revision=public-index-v5 source=verified_public_metadata rows=%d", len(verified["list"]))
+        if verified is not None and verified["search_source"] == "verified_public_metadata":
+            _LOG.warning("hongguo search revision=public-index-v6 source=verified_public_metadata rows=%d", len(verified["list"]))
             return verified
         with self._app_search_lock:
-            return self._with_http_budget(24, self._search_season_supplement, word, page, empty)
+            if verified is None:
+                return self._with_http_budget(24, self._search_season_supplement, word, page, empty)
+            try:
+                result = self._with_http_budget(24, self._search_season_supplement, word, page, empty)
+            except Exception as exc:
+                _LOG.warning("hongguo search revision=public-index-v6 family upstream failure=%s", type(exc).__name__)
+                result = dict(empty, partial=True, msg="上游搜尋未完成；保留已核實劇集")
+            return self._merge_verified_family(word, result, verified)
 
     def _search_dispatch(self, word, page, empty):
         now = time.monotonic()

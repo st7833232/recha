@@ -901,6 +901,8 @@ class Spider(_BaseSpider):
         self._perf_samples = {}
         self._public_cache_lock = threading.Lock()
         self._public_cache = OrderedDict()
+        self._search_catalog_lock = threading.Lock()
+        self._search_catalog = OrderedDict()
         self._proxy_base = ""
         self._identity = None
         self._streams = {}
@@ -1203,6 +1205,11 @@ class Spider(_BaseSpider):
         return {"list": self.categoryContent("real-drama", "1", False, {})["list"][:12]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
+        result = self._category_content(tid, pg, filter, extend)
+        self._remember_search_catalog(result.get("list", []))
+        return result
+
+    def _category_content(self, tid, pg, filter=False, extend=None):
         page = max(1, int(pg or 1))
         tid = str(tid or "real-drama")
         if isinstance(extend, str):
@@ -1318,6 +1325,70 @@ class Spider(_BaseSpider):
         return {"page": page, "pagecount": max(page + int(more), self._search_number(pages, page)),
                 "limit": 10, "total": self._search_number(total, len(items)), "list": items}
 
+    @staticmethod
+    def _search_normalize(value):
+        import unicodedata
+        value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+        return "".join(ch for ch in value if not ch.isspace() and not unicodedata.category(ch).startswith("P"))
+
+    def _remember_search_catalog(self, items):
+        now = time.monotonic()
+        with self._search_catalog_lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                sid = str(item.get("vod_id") or "")
+                if not re.fullmatch(r"\d{6,}", sid) or not item.get("vod_name"):
+                    continue
+                self._search_catalog[sid] = (now, dict(item))
+                self._search_catalog.move_to_end(sid)
+            while len(self._search_catalog) > 1200:
+                self._search_catalog.popitem(last=False)
+
+    def _catalog_matches(self, word):
+        needle = self._search_normalize(word)
+        if not needle:
+            return []
+        now = time.monotonic()
+        matches = []
+        with self._search_catalog_lock:
+            for sid, (seen_at, item) in list(self._search_catalog.items()):
+                if now - seen_at > 600:
+                    self._search_catalog.pop(sid, None)
+                    continue
+                title = self._search_normalize(item.get("vod_name"))
+                if needle in title:
+                    matches.append((0 if title == needle else 1, dict(item)))
+        matches.sort(key=lambda row: row[0])
+        return [item for _, item in matches]
+
+    def _catalog_search_fallback(self, word, page, empty, reason, allow_fetch):
+        # This is only an index of publicly browsed titles, never a full-site search.
+        # Do not send further requests after a denial, verification or rate limit.
+        if page != 1:
+            return dict(empty, msg=reason)
+        items = self._catalog_matches(word)
+        if allow_fetch and len(items) < 10:
+            for tid, category_page in (("real-drama", 1), ("comic-drama", 1),
+                                       ("ai-drama", 1), ("real-drama", 2)):
+                remaining = self._remaining_http_budget()
+                if remaining is not None and remaining < 1.0:
+                    break
+                try:
+                    self._with_http_budget(min(2.5, remaining) if remaining is not None else 2.5,
+                                           self.categoryContent, tid, str(category_page), False,
+                                           {"sort_type": "2"})
+                except Exception as exc:
+                    _LOG.warning("hongguo catalog search category=%s error=%s", tid, type(exc).__name__)
+                items = self._catalog_matches(word)
+                if len(items) >= 10:
+                    break
+        _LOG.warning("hongguo search revision=catalog-v3 source=catalog rows=%d reason=%s",
+                     len(items), reason)
+        return {"page": 1, "pagecount": 1, "limit": max(10, len(items)), "total": len(items),
+                "list": items, "search_source": "catalog", "partial": True,
+                "msg": reason + "；僅搜尋公開分類索引，非完整劇庫"}
+
     def searchContent(self, key, quick=False, pg="1"):
         import unicodedata
         try:
@@ -1328,12 +1399,11 @@ class Spider(_BaseSpider):
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
+        _LOG.warning("hongguo search revision=catalog-v3 invoked page=%d", page)
         return self._with_http_budget(18, self._search_content, word, page, empty)
 
     def _search_content(self, word, page, empty):
-        # Match the public website request documented by jackotom/hongguo-drama:
-        # src/native/hongguo-search.js. No account cookies or private App API.
-        # The HTML search page is a client-rendered shell, not a second data source.
+        # Public web search, then an independent bounded index of public category titles.
         params = {"aid": "8662", "query": word, "page": str(page)}
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -1342,35 +1412,47 @@ class Spider(_BaseSpider):
             "Referer": f"{SITE}/",
             "Connection": "close",
         }
+        reason = "紅果搜尋連線失敗或逾時"
+        allow_fetch = True
         for attempt in range(2):
             try:
                 r = self._http("GET", f"{SITE}/api/search/result", params=params,
-                               headers=headers, timeout=8, allow_redirects=False)
+                               headers=headers, timeout=4, allow_redirects=False)
                 status = r.status_code
                 if status == 200:
-                    result = self._search_result(r.json(), page)
-                    _LOG.warning("hongguo search revision=public-aid-v2 page=%d rows=%d total=%d",
-                                 page, len(result["list"]), result["total"])
-                    return result
-                _LOG.warning("hongguo search revision=public-aid-v2 page=%d HTTP=%d",
-                             page, status)
+                    payload = r.json()
+                    if isinstance(payload, dict) and payload.get("code") not in (None, 0, "0", 200, "200"):
+                        reason = "紅果搜尋服務錯誤：" + str(payload.get("code"))[:80]
+                        allow_fetch = False
+                        break
+                    result = self._search_result(payload, page)
+                    self._remember_search_catalog(result["list"])
+                    _LOG.warning("hongguo search revision=catalog-v3 source=web page=%d rows=%d",
+                                 page, len(result["list"]))
+                    if result["list"] or page > 1:
+                        return result
+                    reason = "官網搜尋無結果"
+                    break
+                reason = "紅果搜尋 HTTP " + str(status)
+                _LOG.warning("hongguo search revision=catalog-v3 HTTP=%d", status)
+                if status in (401, 403, 429) or 300 <= status < 400:
+                    allow_fetch = False
+                    break
                 if status not in (408, 500, 502, 503, 504):
-                    return dict(empty, msg="紅果搜尋 HTTP " + str(status))
+                    break
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
-                _LOG.warning("hongguo search revision=public-aid-v2 attempt=%d network=%s",
-                             attempt + 1, type(exc).__name__)
-            except (ValueError, TypeError, AttributeError) as exc:
-                _LOG.warning("hongguo search revision=public-aid-v2 invalid response: %s",
-                             str(exc)[:150])
-                return dict(empty, msg="紅果搜尋回應異常")
+                _LOG.warning("hongguo search revision=catalog-v3 network=%s", type(exc).__name__)
             except Exception as exc:
-                _LOG.warning("hongguo search revision=public-aid-v2 error=%s", type(exc).__name__)
-                return dict(empty, msg="紅果搜尋失敗")
+                reason = "紅果搜尋回應異常"
+                _LOG.warning("hongguo search revision=catalog-v3 invalid response=%s", type(exc).__name__)
+                # An HTML verification page or unknown response is not a reason to probe.
+                allow_fetch = False
+                break
             if attempt == 0 and not self._http_budget_exhausted():
                 time.sleep(0.2)
             else:
                 break
-        return dict(empty, msg="紅果搜尋連線失敗或逾時")
+        return self._catalog_search_fallback(word, page, empty, reason, allow_fetch)
 
     def detailContent(self, ids):
         return self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)

@@ -1247,35 +1247,127 @@ class Spider(_BaseSpider):
         except Exception:
             return {"page": page, "pagecount": page, "limit": 24, "total": 0, "list": []}
 
-    def searchContent(self, key, quick=False, pg="1"):
-        page = max(1, int(pg or 1))
-        word = str(key or "").strip()[:30]
-        if not word:
-            return {"page": page, "pagecount": 1, "limit": 10, "total": 0, "list": []}
+    @staticmethod
+    def _search_payload(payload):
+        # Only inspect search containers, never unrelated recommendation pools.
+        if not isinstance(payload, dict):
+            raise ValueError("search response is not an object")
+        queue = [(payload, 0)]
+        empty = None
+        while queue:
+            node, depth = queue.pop(0)
+            for name in ("searchList", "search_list"):
+                rows = node.get(name)
+                if isinstance(rows, list):
+                    if rows:
+                        return rows, node
+                    if empty is None:
+                        empty = (rows, node)
+            if depth < 5:
+                for name, child in node.items():
+                    if isinstance(child, dict) and (
+                        name in ("data", "result", "content", "loaderData", "searchData", "searchResult", "search_result")
+                        or "search" in name.lower()
+                    ):
+                        queue.append((child, depth + 1))
+        if empty is not None:
+            return empty
+        raise ValueError("unrecognized search response")
+
+    def _search_items(self, rows):
+        items, seen = [], set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            src = row.get("video_data")
+            if isinstance(src, list):
+                src = next((x for x in src if isinstance(x, dict)), None)
+            if isinstance(src, dict):
+                row = dict(row, video_data=src)
+            try:
+                item = self._to_vod(row)
+            except (TypeError, ValueError, AttributeError):
+                continue
+            sid = item["vod_id"]
+            if not sid or not item["vod_name"] or sid in seen:
+                continue
+            seen.add(sid)
+            items.append(item)
+        return items
+
+    @staticmethod
+    def _search_number(value, default):
         try:
-            params = {"query": word}
-            if page > 1:
-                params["page"] = str(page)
-            r = self._http("GET",
-                f"{SITE}/api/search/result",
-                params=params,
-                headers={"User-Agent": WEB_UA, "Accept": "application/json, text/plain, */*",
-                         "Referer": f"{SITE}/search/{quote(word)}"},
-                timeout=15,
-            )
-            r.raise_for_status()
-            payload = r.json()
-            rows = payload.get("searchList") or []
-            items = [self._to_vod(x) for x in rows]
-            return {
-                "page": page,
-                "pagecount": int(payload.get("totalPages") or (page + 1 if payload.get("hasMore") else page)),
-                "limit": 10,
-                "total": int(payload.get("totalCount") or len(items)),
-                "list": [x for x in items if x["vod_id"]],
-            }
-        except Exception:
-            return {"page": page, "pagecount": 1, "limit": 10, "total": 0, "list": []}
+            return max(0, int(value))
+        except (ValueError, TypeError, OverflowError):
+            return default
+
+    def _search_result(self, payload, page):
+        rows, meta = self._search_payload(payload)
+        items = self._search_items(rows)
+        if rows and not items:
+            raise ValueError("nonempty search list has no recognized dramas")
+        more = meta.get("hasMore", meta.get("has_more", payload.get("hasMore", False)))
+        more = more is True or str(more).lower() in ("1", "true")
+        pages = meta.get("totalPages", meta.get("total_pages", payload.get("totalPages")))
+        total = meta.get("totalCount", meta.get("total_count", payload.get("totalCount")))
+        return {"page": page, "pagecount": max(page, self._search_number(pages, page + int(more))),
+                "limit": 10, "total": self._search_number(total, len(items)), "list": items}
+
+    def searchContent(self, key, quick=False, pg="1"):
+        try:
+            page = max(1, int(pg or 1))
+        except (ValueError, TypeError):
+            page = 1
+        word = str(key or "").strip()[:80]
+        empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
+        if not word:
+            return empty
+        return self._with_http_budget(18, self._search_content, word, page, empty)
+
+    def _search_content(self, word, page, empty):
+        # Public web search only; keep the existing playback and signing paths untouched.
+        # See jackotom/hongguo-drama release-3.4 and N3urda/hongguoTV issue #48.
+        referer = f"{SITE}/search/{quote(word, safe='')}"
+        params = {"query": word, "page": str(page)}
+        headers = {"User-Agent": WEB_UA, "Accept": "application/json, text/plain, */*",
+                   "Accept-Language": "zh-CN,zh;q=0.9", "Referer": referer}
+        for attempt in range(2):
+            try:
+                r = self._http("GET", f"{SITE}/api/search/result", params=params,
+                               headers=headers, timeout=6)
+                if r.status_code in (401, 403, 429):
+                    _LOG.warning("hongguo search API status=%s; stopping requests", r.status_code)
+                    return empty
+                r.raise_for_status()
+                result = self._search_result(r.json(), page)
+                if result["list"] or page > 1:
+                    return result
+                # A genuinely empty first page may also reflect a changed response shape.
+                break
+            except requests.exceptions.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else 0
+                _LOG.warning("hongguo search API attempt=%d status=%s", attempt + 1, status)
+                if status not in (500, 502, 503, 504):
+                    break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                _LOG.warning("hongguo search API attempt=%d network failure", attempt + 1)
+            except Exception as exc:
+                _LOG.warning("hongguo search API invalid response type=%s", type(exc).__name__)
+                break
+            if self._http_budget_exhausted():
+                return empty
+        # SSR may be a client-only shell; only use actual search data when present.
+        if page == 1 and not self._http_budget_exhausted():
+            try:
+                data = self._router_data(referer)
+                result = self._search_result(data, page)
+                if result["list"]:
+                    _LOG.info("hongguo search SSR fallback succeeded")
+                    return result
+            except Exception as exc:
+                _LOG.warning("hongguo search SSR unavailable type=%s", type(exc).__name__)
+        return empty
 
     def detailContent(self, ids):
         return self._with_http_budget(DETAIL_HTTP_BUDGET, self._detail_content, ids)

@@ -1493,6 +1493,107 @@ class Spider(_BaseSpider):
         response.raise_for_status()
         return self._app_search_parse(response.json(), cursor)
 
+    @staticmethod
+    def _season_title(value):
+        """Recognize a trailing explicit season/part, never infer one from a bare title."""
+        import unicodedata
+        value = unicodedata.normalize("NFKC", str(value or "")).strip()
+        match = re.fullmatch(r"(.+?)\s*[\(\[【]?\s*第\s*([0-9]{1,2}|[零〇一二两兩三四五六七八九十]{1,3})\s*([季部])\s*[\)\]】]?", value)
+        if not match:
+            return None
+        base, raw, unit = match.groups()
+        base = base.strip(" \t-_:：·")
+        if not base:
+            return None
+        digits = {ch: i for i, ch in enumerate("零一二三四五六七八九")}
+        digits.update({"〇": 0, "两": 2, "兩": 2})
+        if raw.isascii() and raw.isdigit():
+            number = int(raw)
+        elif raw in digits:
+            number = digits[raw]
+        elif raw.count("十") == 1:
+            left, right = raw.split("十")
+            if (left and (left not in digits or digits[left] == 0)) or (right and (right not in digits or digits[right] == 0)):
+                return None
+            number = (digits[left] if left else 1) * 10 + (digits[right] if right else 0)
+        else:
+            return None
+        return (base, number, unit) if 1 <= number <= 99 else None
+
+    def _season_matches(self, title, target):
+        parsed = self._season_title(title)
+        return bool(parsed and parsed[1:] == target[1:] and
+                    self._search_normalize(parsed[0]) == self._search_normalize(target[0]))
+
+    def _season_queries(self, word, target):
+        base, number, unit = target
+        digits = "零一二三四五六七八九"
+        chinese = digits[number] if number < 10 else (
+            ("" if number < 20 else digits[number // 10]) + "十" +
+            (digits[number % 10] if number % 10 else ""))
+        candidates = [f"{base}第{number}{unit}", f"{base}第{chinese}{unit}"]
+        normalized = self._search_normalize(word)
+        # Reserve the second request for the series' base title.
+        variant = next((q for q in candidates if self._search_normalize(q) != normalized), None)
+        return ([variant] if variant else []) + [base]
+
+    def _search_season_supplement(self, word, page, empty):
+        result = self._search_dispatch(word, page, empty)
+        target = self._season_title(word)
+        if page != 1 or target is None or not isinstance(result, dict):
+            return result
+        primary = list(result.get("list") or [])
+        state = self._app_search_states.get(word)
+        if not state or result.get("msg") or result.get("search_source") == "catalog":
+            return result
+        source = state.get("source")
+        if source not in ("app", "web"):
+            return result
+        # Never restart a rejected request or overwrite a valid primary cursor.
+        matches = [item for item in primary if self._season_matches(item.get("vod_name"), target)]
+        seen = {str(item.get("vod_id")) for item in primary}
+        if not matches:
+            for query in self._season_queries(word, target):
+                remaining = self._remaining_http_budget()
+                if remaining is not None and remaining < 1.0:
+                    break
+                try:
+                    if source == "app":
+                        cursor = {"general": bool(state.get("season_general"))}
+                        candidates, _, found = self._with_http_budget(2.5, self._app_search_request, query, cursor)
+                        if not found:
+                            break
+                    else:
+                        extra = self._with_http_budget(2.5, self._search_content, query, 1,
+                                                       {"page": 1, "pagecount": 1, "limit": 10, "total": 0, "list": []})
+                        if extra.get("msg") or extra.get("search_source") == "catalog":
+                            break
+                        candidates = extra.get("list") or []
+                except PermissionError:
+                    break
+                except Exception as exc:
+                    _LOG.warning("hongguo season supplement stopped=%s", type(exc).__name__)
+                    break
+                for item in candidates:
+                    sid = str(item.get("vod_id") or "")
+                    if sid and sid not in seen and self._season_matches(item.get("vod_name"), target):
+                        seen.add(sid)
+                        matches.append(item)
+                if matches:
+                    break
+        if not matches:
+            return result
+        matched_ids = {str(item.get("vod_id")) for item in matches}
+        merged = matches + [item for item in primary if str(item.get("vod_id")) not in matched_ids]
+        self._remember_search_catalog(matches)
+        output = dict(result, list=merged, total=max(len(merged), int(result.get("total") or 0)))
+        if source == "app":
+            state["seen"].update(matched_ids)
+            state["pages"][1] = output
+        _LOG.warning("hongguo season supplement requested=%d matched=%d rows=%d",
+                     target[1], len(matches), len(merged))
+        return output
+
     def searchContent(self, key, quick=False, pg="1"):
         import unicodedata
         try:
@@ -1505,7 +1606,7 @@ class Spider(_BaseSpider):
             return empty
         _LOG.warning("hongguo search revision=app-v4 invoked page=%d", page)
         with self._app_search_lock:
-            return self._with_http_budget(24, self._search_dispatch, word, page, empty)
+            return self._with_http_budget(24, self._search_season_supplement, word, page, empty)
 
     def _search_dispatch(self, word, page, empty):
         now = time.monotonic()
@@ -1531,12 +1632,15 @@ class Spider(_BaseSpider):
         try:
             # Reserve time for the existing public-web path on technical failure.
             items, next_cursor, found = self._with_http_budget(12, self._app_search_request, word, cursor)
+            if page == 1:
+                state["season_general"] = bool(cursor.get("general"))
             if page == 1 and not items and not cursor.get("general"):
                 if not self._http_budget_exhausted():
                     fallback = {"general": True}
                     other_items, other_cursor, other_found = self._with_http_budget(5, self._app_search_request, word, fallback)
                     if other_items or (other_found and not found):
                         items, next_cursor, found = other_items, other_cursor, other_found
+                        state["season_general"] = True
             if not found:
                 raise ValueError("APP_SEARCH_TAB_MISSING")
             if not items and page == 1:

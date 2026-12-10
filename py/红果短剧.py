@@ -1655,10 +1655,16 @@ class Spider(_BaseSpider):
         normalized = self._search_normalize(word)
         exact_reference = str(word).strip() in (
             sid, f"{SITE}/detail?series_id={sid}", f"{SITE}/player/{sid}")
-        family = normalized in {self._search_normalize(base) for base in bases}
+        # A title fragment also finds this verified record. Strip only known sixth-season
+        # suffixes, require at least two CJK characters, and never match another season.
+        exact_title = normalized in aliases
+        stem = re.sub(r"(?:第6季|第六季|六季|6)$", "", normalized)
+        family = (not exact_title and not exact_reference
+                  and len(re.findall(r"[\u3400-\u9fff]", stem)) >= 2
+                  and any(stem in self._search_normalize(base) for base in bases))
         if family and page != 1:
-            return None  # The base-title query keeps normal upstream pagination.
-        if normalized not in aliases and not exact_reference and not family:
+            return None  # Preserve ordinary upstream pagination.
+        if not exact_title and not exact_reference and not family:
             return None
         rows = [{"vod_id": sid, "vod_name": title, "vod_pic": "",
                  "vod_remarks": "全153集", "vod_content": "",
@@ -1680,7 +1686,7 @@ class Spider(_BaseSpider):
         if state and state.get("source") == "app":
             state["seen"].update(str(item["vod_id"]) for item in extra)
             state["pages"][1] = output
-        _LOG.warning("hongguo search revision=public-index-v6 source=family supplemented=%d", len(extra))
+        _LOG.warning("hongguo search revision=public-index-v7 source=family supplemented=%d", len(extra))
         return output
 
     def searchContent(self, key, quick=False, pg="1"):
@@ -1693,18 +1699,19 @@ class Spider(_BaseSpider):
         empty = {"page": page, "pagecount": page, "limit": 10, "total": 0, "list": []}
         if not word:
             return empty
-        _LOG.warning("hongguo search revision=public-index-v6 invoked page=%d", page)
+        _LOG.warning("hongguo search revision=public-index-v7 invoked page=%d", page)
         verified = self._verified_public_title_search(word, page)
         if verified is not None and verified["search_source"] == "verified_public_metadata":
-            _LOG.warning("hongguo search revision=public-index-v6 source=verified_public_metadata rows=%d", len(verified["list"]))
+            _LOG.warning("hongguo search revision=public-index-v7 source=verified_public_metadata rows=%d", len(verified["list"]))
             return verified
         with self._app_search_lock:
             if verified is None:
                 return self._with_http_budget(24, self._search_season_supplement, word, page, empty)
             try:
-                result = self._with_http_budget(24, self._search_season_supplement, word, page, empty)
+                # Keep the verified result responsive even when upstream search is slow.
+                result = self._with_http_budget(10, self._search_season_supplement, word, page, empty)
             except Exception as exc:
-                _LOG.warning("hongguo search revision=public-index-v6 family upstream failure=%s", type(exc).__name__)
+                _LOG.warning("hongguo search revision=public-index-v7 family upstream failure=%s", type(exc).__name__)
                 result = dict(empty, partial=True, msg="上游搜尋未完成；保留已核實劇集")
             return self._merge_verified_family(word, result, verified)
 

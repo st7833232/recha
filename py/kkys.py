@@ -405,6 +405,7 @@ COMMON_LANG = _filter_values([
 
 COMMON_YEAR = _filter_values([
     ("全部", ""),
+    ("2027", "2027"),
     ("2026", "2026"),
     ("2025", "2025"),
     ("2024", "2024"),
@@ -716,11 +717,14 @@ class Spider(BaseSpider):
         elif str(tid) == "2":
             filters.append({"key": "type", "name": "類型", "value": SERIES_TYPES})
 
-        # These four dimensions are shared by the current KKYS show route.
+        # The short drama page has no year picker. Keep its legacy options.
+        years = COMMON_YEAR
+        if str(tid) == "6":
+            years = [item for item in years if item["v"] != "2027"]
         filters.extend([
             {"key": "area", "name": "地區", "value": COMMON_AREA},
             {"key": "lang", "name": "語言", "value": COMMON_LANG},
-            {"key": "year", "name": "年份", "value": COMMON_YEAR},
+            {"key": "year", "name": "年份", "value": years},
             {"key": "sort", "name": "排序", "value": COMMON_SORT},
         ])
         return filters

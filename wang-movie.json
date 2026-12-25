@@ -61,6 +61,7 @@
       "api": "./py/kkys.py",
       "searchable": 1,
       "quickSearch": 1,
+      "filterable": 1,
       "changeable": 1
     },
     {
@@ -830,7 +831,7 @@
       "type": 3,
       "api": "./py/哔哩.py",
       "searchable": 1,
-      "filterable": 0,
+      "filterable": 1,
       "changeable": 0
     },
     {

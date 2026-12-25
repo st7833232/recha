@@ -4,7 +4,7 @@
 # @Function:
 
 import time
-from urllib.parse import quote
+from urllib.parse import urlencode
 import requests
 import re
 import sys
@@ -102,7 +102,8 @@ class BiliBili:
                         {"v":'-1',"n":"全部"},{"v":'1',"n":"1月"},{"v":'4',"n":"4月"},{"v":'7',"n":"7月"},{"v":'10',"n":"10月"}
                     ]},
                     {"key":"year","name":"年份","value":[
-                        {"v":'-1',"n":"全部"},{"v":"[2025,2026)","n":"2025"},{"v":"[2024,2025)","n":"2024"},
+                        {"v":'-1',"n":"全部"},{"v":"[2027,2028)","n":"2027"},{"v":"[2026,2027)","n":"2026"},
+                        {"v":"[2025,2026)","n":"2025"},{"v":"[2024,2025)","n":"2024"},
                         {"v":"[2023,2024)","n":"2023"},{"v":"[2022,2023)","n":"2022"},{"v":"[2021,2022)","n":"2021"},
                         {"v":"[2020,2021)","n":"2020"},{"v":"[2019,2020)","n":"2019"},{"v":"[2018,2019)","n":"2018"},
                         {"v":"[2017,2018)","n":"2017"},{"v":"[2016,2017)","n":"2016"},{"v":"[2015,2016)","n":"2015"},
@@ -140,7 +141,8 @@ class BiliBili:
                         {"v":'-1',"n":"全部"},{"v":'1',"n":"免费"},{"v":"2,6","n":"付费"},{"v":"4,6","n":"大会员"}
                     ]},
                     {"key":"year","name":"年份","value":[
-                        {"v":'-1',"n":"全部"},{"v":"[2025,2026)","n":"2025"},{"v":"[2024,2025)","n":"2024"},
+                        {"v":'-1',"n":"全部"},{"v":"[2027,2028)","n":"2027"},{"v":"[2026,2027)","n":"2026"},
+                        {"v":"[2025,2026)","n":"2025"},{"v":"[2024,2025)","n":"2024"},
                         {"v":"[2023,2024)","n":"2023"},{"v":"[2022,2023)","n":"2022"},{"v":"[2021,2022)","n":"2021"},
                         {"v":"[2020,2021)","n":"2020"},{"v":"[2019,2020)","n":"2019"},{"v":"[2018,2019)","n":"2018"},
                         {"v":"[2017,2018)","n":"2017"},{"v":"[2016,2017)","n":"2016"},{"v":"[2015,2016)","n":"2015"},
@@ -267,9 +269,9 @@ class BiliBili:
     def categoryContent(self, cid, page, filter, ext):
         video_list = []
         url = f"https://api.bilibili.com/pgc/season/index/result?order=2&sort=2&pagesize=20&type=1&st={cid}&season_type={cid}&page={page}"
-        if len(list(ext.keys())) > 0:
-            key = list(ext.keys())[0]
-            url += f'&{key}={quote(ext[key])}'
+        filters = {key: value for key, value in (ext or {}).items() if value not in (None, "")}
+        if filters:
+            url += "&" + urlencode(filters)
         response = requests.get(url, headers=self.headers, timeout=5)
         data_list = response.json()['data']['list']
         for vod in data_list:

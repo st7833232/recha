@@ -717,14 +717,10 @@ class Spider(BaseSpider):
         elif str(tid) == "2":
             filters.append({"key": "type", "name": "類型", "value": SERIES_TYPES})
 
-        # The short drama page has no year picker. Keep its legacy options.
-        years = COMMON_YEAR
-        if str(tid) == "6":
-            years = [item for item in years if item["v"] != "2027"]
         filters.extend([
             {"key": "area", "name": "地區", "value": COMMON_AREA},
             {"key": "lang", "name": "語言", "value": COMMON_LANG},
-            {"key": "year", "name": "年份", "value": years},
+            {"key": "year", "name": "年份", "value": COMMON_YEAR},
             {"key": "sort", "name": "排序", "value": COMMON_SORT},
         ])
         return filters
@@ -971,7 +967,6 @@ class Spider(BaseSpider):
             {"type_id": "2", "type_name": "連續劇"},
             {"type_id": "3", "type_name": "動漫"},
             {"type_id": "4", "type_name": "綜藝紀錄"},
-            {"type_id": "6", "type_name": "短剧"},
         ]
         result = {"class": classes}
         if filter:

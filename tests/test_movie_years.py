@@ -33,6 +33,15 @@ class MovieYears(unittest.TestCase):
         for api in ("./py/kkys.py", "./py/哔哩.py"):
             self.assertEqual(next(s for s in sites if s["api"] == api)["filterable"], 1)
 
+    def test_kkys_categories_without_short_drama(self):
+        spider, _ = load_spider("kkys.py")
+        expected = ["1", "2", "3", "4"]
+        for enabled in (False, True):
+            home = spider.homeContent(enabled)
+            self.assertEqual([item["type_id"] for item in home["class"]], expected)
+            if enabled:
+                self.assertEqual(set(home["filters"]), set(expected))
+
     def test_kkys_menu_and_route(self):
         spider, _ = load_spider("kkys.py")
         spider._get = Mock(return_value="")
@@ -43,7 +52,6 @@ class MovieYears(unittest.TestCase):
                 self.assertEqual(sum(v["v"] == "2027" for v in options), 1)
                 spider.categoryContent(tid, 1, True, {"year": options[1]["v"]})
                 self.assertEqual(urlsplit(spider._get.call_args[0][0]).path, f"/show/{tid}----2027-3-1.html")
-        self.assertNotIn("2027", [v["v"] for v in years(spider, "6")])
         spider.categoryContent("1", 2, True, {"year": "2010_2019", "sort": "2"})
         self.assertEqual(urlsplit(spider._get.call_args[0][0]).path, "/show/1----2010_2019-2-2.html")
 

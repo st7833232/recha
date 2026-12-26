@@ -28,23 +28,41 @@ def inspect_catalog():
 
     menu = m.rows(read("/api/term/home_fenlei").get("data"))
     print("MENU", [(v.get("id"), v.get("name"), v.get("abbr")) for v in menu][:12])
-    for tid in ("1", "67"):
+    for tid in ("1", "2", "3", "4", "50", "67"):
         options = m.rows(read("/api/crumb/filterOptions", fcate_pid=tid).get("data"))
-        for group in options:
-            print("OPTIONS", tid, group.get("key"), [(v.get("name"), v.get("id"))
-                  for v in m.rows(group.get("data"))[:5]])
-    for tid in dict.fromkeys([menu[0]["id"] if menu else 0, 1, 67]):
+        print("OPTIONS", tid, {g["key"]: [(v.get("name"), v.get("id"))
+              for v in m.rows(g.get("data"))[:4]] for g in options if g.get("key") in ("year", "sort")})
+    for tid in (88, 67, 99, 50):
         feed = read("/api/dyTag/hand_data", category_id=tid).get("data")
         if isinstance(feed, dict):
             print("HOME", tid, list(feed)[:12])
-            for key, group in list(feed.items())[:3]:
+            for key, group in list(feed.items())[:1]:
                 print("HOME", tid, key, len(m.rows(group)), sample(m.rows(group)))
-    for tid in ("1", "2", "3", "4", "67"):
-        result = read("/api/crumb/list", fcate_pid=tid, page=1)
+                if m.rows(group):
+                    print("HOME fields", list(m.rows(group)[0])[:22])
+    for tid in ("1", "2", "3", "4", "50", "67"):
+        path = "/api/crumb/shortList" if tid == "67" else "/api/crumb/list"
+        args = dict(fcate_pid=tid, category_id="", area="", year="", type="", sort="", page=1, limit=15)
+        result = read(path, **args)
         items = m.rows(result.get("data"))
         print("LIST", tid, list(result), result.get("total"), len(items), sample(items))
-        if tid == "1" and items:
-            print("LIST fields", list(items[0]), items[0].get("years"))
+        if tid == "1":
+            if items:
+                print("LIST fields", list(items[0]), items[0].get("years"), items[0].get("year"))
+            for year in ("162", "2027"):
+                args.update(year=year, sort="hot")
+                data = m.rows(read(path, **args).get("data"))
+                print("YEAR", year, len(data), sample(data), data[0].get("year") if data else None)
+        if tid == "67" and not items:
+            for params in [dict(fcate_pid=tid, category_id=0, sort="hot", page=1, limit=15),
+                           dict(fcate_pid=tid, category_id=70, sort="update", page=1, limit=15)]:
+                print("LIST short", params["category_id"], sample(m.rows(read(path, **params).get("data"))))
+    for key in ("2027", "复仇者联盟6"):
+        hits = m.rows(read("/api/v2/search/videoV2", key=key, page=1).get("data"))
+        print("YEAR search", sample(hits), [v.get("year") or v.get("years") for v in hits[:4]])
+        if hits:
+            detail = read("/api/video/detailv2", id=hits[0].get("id")).get("data") or {}
+            print("YEAR detail", detail.get("year"), detail.get("years"))
     for sort in ("update", "hot", "rating"):
         page = s.categoryContent("1", 1, True, {"sort": sort})
         print("CATALOG", sort, page.get("total"), page["pagecount"], len(page["list"]),

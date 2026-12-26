@@ -14,64 +14,28 @@ def report(name, ok, detail=""):
     if not ok:
         failed.append(name)
 
-def inspect_catalog():
-    """Compare public catalog metadata and ordering without logging URLs."""
-    def read(path, **params):
-        try:
-            return s._request(m.HOSTS[0], path, params)
-        except Exception as exc:
-            print("CATALOG", path, type(exc).__name__, str(exc)[:60] if isinstance(exc, ValueError) else "")
-            return {}
 
-    def sample(items):
-        return [(x.get("id"), m.string(x.get("title"))[:20], m.string(x.get("years"))) for x in items[:4]]
+def summary(page):
+    return "count=%d first=%s" % (len(page["list"]), [v["vod_name"][:24] for v in page["list"][:4]])
 
-    menu = m.rows(read("/api/term/home_fenlei").get("data"))
-    print("MENU", [(v.get("id"), v.get("name"), v.get("abbr")) for v in menu][:12])
-    for tid in ("1", "2", "3", "4", "50", "67"):
-        options = m.rows(read("/api/crumb/filterOptions", fcate_pid=tid).get("data"))
-        print("OPTIONS", tid, {g["key"]: [(v.get("name"), v.get("id"))
-              for v in m.rows(g.get("data"))[:4]] for g in options if g.get("key") in ("year", "sort")})
-    for tid in (88, 67, 99, 50):
-        feed = read("/api/dyTag/hand_data", category_id=tid).get("data")
-        if isinstance(feed, dict):
-            print("HOME", tid, list(feed)[:12])
-            for key, group in list(feed.items())[:1]:
-                print("HOME", tid, key, len(m.rows(group)), sample(m.rows(group)))
-                if m.rows(group):
-                    print("HOME fields", list(m.rows(group)[0])[:22])
-    for tid in ("1", "2", "3", "4", "50", "67"):
-        path = "/api/crumb/shortList" if tid == "67" else "/api/crumb/list"
-        args = dict(fcate_pid=tid, category_id="", area="", year="", type="", sort="", page=1, limit=15)
-        result = read(path, **args)
-        items = m.rows(result.get("data"))
-        print("LIST", tid, list(result), result.get("total"), len(items), sample(items))
-        if tid == "1":
-            if items:
-                print("LIST fields", list(items[0]), items[0].get("years"), items[0].get("year"))
-            for year in ("162", "2027"):
-                args.update(year=year, sort="hot")
-                data = m.rows(read(path, **args).get("data"))
-                print("YEAR", year, len(data), sample(data), data[0].get("year") if data else None)
-        if tid == "67" and not items:
-            for params in [dict(fcate_pid=tid, category_id=0, sort="hot", page=1, limit=15),
-                           dict(fcate_pid=tid, category_id=70, sort="update", page=1, limit=15)]:
-                print("LIST short", params["category_id"], sample(m.rows(read(path, **params).get("data"))))
-    for key in ("2027", "复仇者联盟6"):
-        hits = m.rows(read("/api/v2/search/videoV2", key=key, page=1).get("data"))
-        print("YEAR search", sample(hits), [v.get("year") or v.get("years") for v in hits[:4]])
-        if hits:
-            detail = read("/api/video/detailv2", id=hits[0].get("id")).get("data") or {}
-            print("YEAR detail", detail.get("year"), detail.get("years"))
-    for sort in ("update", "hot", "rating"):
-        page = s.categoryContent("1", 1, True, {"sort": sort})
-        print("CATALOG", sort, page.get("total"), page["pagecount"], len(page["list"]),
-              [v["vod_name"][:20] for v in page["list"][:4]])
 
-inspect_catalog()
-catalog = s.categoryContent("1", 1, True, {"sort":"hot"})
-items = catalog.get("list", [])
-report("CATEGORY", bool(items), "count=" + str(len(items)))
+for tid in ("88", "99", "0", "2", "3", "4", "50"):
+    page = s.categoryContent(tid, 1, True, {})
+    report("CATALOG_" + tid, bool(page["list"]), summary(page))
+
+catalog = s.categoryContent("1", 1, True, {})
+items = catalog["list"]
+report("CATEGORY", bool(items), summary(catalog))
+second = s.categoryContent("1", 2, True, {})
+first_ids = [v["vod_id"] for v in items]
+next_ids = [v["vod_id"] for v in second["list"]]
+report("PAGE_TWO", catalog["pagecount"] >= 2 and bool(next_ids) and first_ids != next_ids, summary(second))
+year = s.categoryContent("1", 1, True, {"year": "2027"})
+if year.get("msg") and "2027" in year["msg"]:
+    print("YEAR_2027 PENDING", year["msg"], flush=True)
+else:
+    report("YEAR_2027", "msg" not in year and (not year["list"] or year["list"] != items), summary(year))
+
 shorts = s.categoryContent("67", 1, True, {})
 report("SHORT_CATEGORY", bool(shorts.get("list")), "count=" + str(len(shorts.get("list", []))))
 search = s.searchContent("大闹天宫", False, 1)

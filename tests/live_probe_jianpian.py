@@ -14,6 +14,43 @@ def report(name, ok, detail=""):
     if not ok:
         failed.append(name)
 
+def inspect_catalog():
+    """Compare public catalog metadata and ordering without logging URLs."""
+    def read(path, **params):
+        try:
+            return s._request(m.HOSTS[0], path, params)
+        except Exception as exc:
+            print("CATALOG", path, type(exc).__name__, str(exc)[:60] if isinstance(exc, ValueError) else "")
+            return {}
+
+    def sample(items):
+        return [(x.get("id"), m.string(x.get("title"))[:20], m.string(x.get("years"))) for x in items[:4]]
+
+    menu = m.rows(read("/api/term/home_fenlei").get("data"))
+    print("MENU", [(v.get("id"), v.get("name"), v.get("abbr")) for v in menu][:12])
+    for tid in ("1", "67"):
+        options = m.rows(read("/api/crumb/filterOptions", fcate_pid=tid).get("data"))
+        for group in options:
+            print("OPTIONS", tid, group.get("key"), [(v.get("name"), v.get("id"))
+                  for v in m.rows(group.get("data"))[:5]])
+    for tid in dict.fromkeys([menu[0]["id"] if menu else 0, 1, 67]):
+        feed = read("/api/dyTag/hand_data", category_id=tid).get("data")
+        if isinstance(feed, dict):
+            print("HOME", tid, list(feed)[:12])
+            for key, group in list(feed.items())[:3]:
+                print("HOME", tid, key, len(m.rows(group)), sample(m.rows(group)))
+    for tid in ("1", "2", "3", "4", "67"):
+        result = read("/api/crumb/list", fcate_pid=tid, page=1)
+        items = m.rows(result.get("data"))
+        print("LIST", tid, list(result), result.get("total"), len(items), sample(items))
+        if tid == "1" and items:
+            print("LIST fields", list(items[0]), items[0].get("years"))
+    for sort in ("update", "hot", "rating"):
+        page = s.categoryContent("1", 1, True, {"sort": sort})
+        print("CATALOG", sort, page.get("total"), page["pagecount"], len(page["list"]),
+              [v["vod_name"][:20] for v in page["list"][:4]])
+
+inspect_catalog()
 catalog = s.categoryContent("1", 1, True, {"sort":"hot"})
 items = catalog.get("list", [])
 report("CATEGORY", bool(items), "count=" + str(len(items)))

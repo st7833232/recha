@@ -24,7 +24,8 @@ from base.spider import Spider as BaseSpider
 
 
 SITE = "https://www.kkys20.com"
-IMG_HOST = "https://vres.jzxjlj.com"
+IMG_HOST = "https://vres.crw279.com"
+RETIRED_IMG_HOST = "vres.jzxjlj.com"
 UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
@@ -161,6 +162,7 @@ def _image_host(source, fallback=IMG_HOST):
     try:
         parts = urlsplit(value)
         if (parts.scheme.lower() in ("http", "https") and parts.hostname
+                and parts.hostname != RETIRED_IMG_HOST
                 and not parts.username and not parts.password
                 and not parts.query and not parts.fragment
                 and not re.search(r"\s", value)):
@@ -170,16 +172,32 @@ def _image_host(source, fallback=IMG_HOST):
     return fallback
 
 
+def _asset_image_host(root, fallback):
+    """KKYS pairs vf.<domain> site assets with vres.<domain> poster paths."""
+    for node in _walk(root):
+        if node.tag not in ("script", "link", "img"):
+            continue
+        asset = node.attr("href" if node.tag == "link" else "src")
+        match = re.match(r"^(?:https:)?//vf\.((?:[a-z0-9-]+\.)+[a-z]{2,})/vod_pc_static_kkdy/",
+                         asset, re.I)
+        if match:
+            host = "vres." + match.group(1).lower()
+            if host != RETIRED_IMG_HOST:
+                return "https://" + host
+    return fallback
+
+
 def _rewrite_image(value, image_host=IMG_HOST, base_url=SITE + "/"):
     raw = _clean(value).replace("\\/", "/")
     if not raw or re.search(r"logo_placeholder|placeholder_vertical", raw, re.I):
         return ""
     # Ignore inline placeholders and other non-web schemes.
     if raw.startswith("//"):
-        return "https:" + raw
+        raw = "https:" + raw
     if re.match(r"^https?://", raw, re.I):
         image_origin = _origin_of(raw)
-        if image_origin.lower() == _origin_of(base_url).lower():
+        if (image_origin.lower() == _origin_of(base_url).lower()
+                or image_origin.lower().split("://", 1)[-1] == RETIRED_IMG_HOST):
             return image_host + raw[len(image_origin):]
         return raw
     if re.match(r"^[a-z][a-z0-9+.-]*:", raw, re.I) or raw.startswith("#"):
@@ -549,15 +567,16 @@ class Spider(BaseSpider):
     # Shared parsing
     # ------------------------------------------------------------------
 
-    def _page_image_host(self, source, base_url, fallback=IMG_HOST):
-        """Resolve RDUL from the linked site configuration, once per script URL."""
+    def _page_image_host(self, source, base_url, fallback=IMG_HOST, root=None):
+        """Prefer explicit RDUL configuration, then infer from current site assets."""
         inline = _image_host(source, "")
         if inline:
             return inline
-        root = _parse_dom(source)
+        if root is None:
+            root = _parse_dom(source)
         for script in _find_all(root, tag="script", attr_name="src"):
-            url = _absolute(script.attr("src"), base_url)
             try:
+                url = _absolute(script.attr("src"), base_url)
                 parts = urlsplit(url)
                 if (parts.scheme != "https" or not parts.hostname or parts.username
                         or parts.password or parts.path.rsplit("/", 1)[-1].lower() != "rdul.js"):
@@ -574,7 +593,7 @@ class Spider(BaseSpider):
                 with self._image_lock:
                     self._image_config = {url: (time.monotonic(), host)}
                 return host
-        return fallback
+        return _asset_image_host(root, fallback)
 
     def _poster(self, node, base_url, image_host=IMG_HOST):
         images = _find_all(node, tag="img")
@@ -671,8 +690,8 @@ class Spider(BaseSpider):
         return item
 
     def _parse_list(self, source, base_url, fallback_host=IMG_HOST):
-        image_host = self._page_image_host(source, base_url, fallback_host)
         root = _parse_dom(source)
+        image_host = self._page_image_host(source, base_url, fallback_host, root)
         candidates = _find_all(root, cls="module-item")
         if not candidates:
             candidates = _find_all(root, cls="search-result-item")
@@ -829,8 +848,8 @@ class Spider(BaseSpider):
         return self._image_from_raw_fragment(fragment, image_host, base_url)
 
     def _parse_search_list(self, source, base_url, fallback_host=IMG_HOST):
-        image_host = self._page_image_host(source, base_url, fallback_host)
         root = _parse_dom(source)
+        image_host = self._page_image_host(source, base_url, fallback_host, root)
         nodes = _find_all(root, cls="search-result-item")
 
         result = []
@@ -1064,7 +1083,7 @@ class Spider(BaseSpider):
             if meta_title:
                 title = _clean(meta_title.attr("content"))
 
-        image_host = self._page_image_host(source, detail_url)
+        image_host = self._page_image_host(source, detail_url, root=root)
         pic = ""
         pic_box = _first(_find_all(root, cls="detail-pic"))
         if pic_box:

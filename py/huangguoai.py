@@ -15,7 +15,7 @@ import secrets
 import json
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urljoin, urlparse, urlsplit, parse_qs
@@ -189,7 +189,8 @@ class _CatalogHTMLParser(HTMLParser):
             key = a.get('data-channel-panel')
             if key and str(a.get('data-panel-total','')).isdigit():
                 self.totals[key] = int(a['data-panel-total'])
-            if self.group is None and ((self.original and 'is-active' in classes) or (not self.original and key == self.panel)):
+            if self.group is None and ((self.original and 'is-active' in classes) or
+                                       (not self.original and (self.panel is None or key == self.panel))):
                 self.group = {'kind': 'grid', 'key': key, 'rows': []}
                 frame['group'] = True
         if tag == 'template' and self.group is None and not self.original and a.get('data-panel-cards') == self.panel:
@@ -201,7 +202,8 @@ class _CatalogHTMLParser(HTMLParser):
                          'cover': '', '_episode': [], '_badge': []}
             frame['card'] = True
         if self.card is not None:
-            if tag == 'a' and 'hg-drama-card__cover-link' in classes:
+            frame['title'] = 'hg-drama-card__title' in classes
+            if tag == 'a' and ('hg-drama-card__cover-link' in classes or frame['title']):
                 m = re.search(r'/video/(\d+)', a.get('href') or '')
                 if m:
                     self.card['id'] = m.group(1)
@@ -225,6 +227,8 @@ class _CatalogHTMLParser(HTMLParser):
 
     def handle_data(self, data):
         if self.card is not None:
+            if not self.card['title'] and any(f.get('title') for f in self.stack):
+                self.card['title'] = data.strip()
             if any(f['episode'] for f in self.stack):
                 self.card['_episode'].append(data)
             if any(f['badge'] for f in self.stack):
@@ -291,7 +295,8 @@ class Spider(BaseSpider):
         '26': 'ai-huanlian',
         '27': 'ai-mogai',
     }
-    VERSION = '2026-12-05-v18-catalog-html'
+    VERSION = '2027-01-02-v19-android-home'
+    HOME_WAIT = 12.0
     FILTER_CACHE_SECONDS = 180
     CATALOG_SCAN_SIZE = 50
     CATALOG_CACHE_LIMIT = 8
@@ -328,13 +333,20 @@ class Spider(BaseSpider):
         self.headers = {'User-Agent': self.UA, 'Accept': 'application/json',
                         'Referer': self.SITE + '/'}
         self.session = requests.Session()
-        retry = Retry(total=2, backoff_factor=.4,
-                      status_forcelist=[429, 500, 502, 503, 504],
-                      allowed_methods=frozenset(('GET', 'POST')))
+        retry_options = dict(total=2, backoff_factor=.4, status_forcelist=[429, 500, 502, 503, 504])
+        methods = frozenset(('GET', 'POST'))
+        try:
+            retry = Retry(allowed_methods=methods, **retry_options)
+        except TypeError:  # Older Android bundles with urllib3 < 1.26
+            retry = Retry(method_whitelist=methods, **retry_options)
         self.session.mount('https://', HTTPAdapter(max_retries=retry))
         self.session.mount('http://', HTTPAdapter(max_retries=retry))
         self._img_cache = {}
         self._lock = threading.RLock()
+        self._home_job = None
+        self._home_at = 0
+        # Don't retry slow catalog reads inside the Android client's 30 s task.
+        self._index_session = requests.Session() if mode == 'android' else self.session
         self._cover_diagnostics = Counter()
         self._tag_cache = {}
         self._catalog_lock = threading.RLock()
@@ -346,7 +358,8 @@ class Spider(BaseSpider):
         self._catalog_requests = {}
         self._html_catalog_modes = {}
         self._catalog_debug = self._flag(opts.get('catalog_debug')) is True
-        self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
+        if cmode == 'file':
+            self._tmp_dir = os.path.join(tempfile.gettempdir(), 'hg_covers')
 
     @staticmethod
     def _parse_extend(extend):
@@ -649,17 +662,19 @@ class Spider(BaseSpider):
                     'body': base64.b64encode(payload).decode('ascii') if payload else '',
                     'content_type': 'application/json' if method == 'POST' else ''}
         errors = []
+        catalog = method == 'GET' and path.startswith(('/api/videos?', '/api/site/sorts/', '/api/videos/category/'))
+        session = self._index_session if catalog else self.session
+        timeout = (1.5, 2) if session is not self.session else 16
         for edge in (True, False):
             try:
                 headers = dict(self.headers)
                 if not edge and method == 'POST':
                     headers.update({'Content-Type': 'application/json', 'Origin': self.SITE})
                 if edge:
-                    response = self.session.post(self.SITE + '/api/edge/request',
-                                                 json=envelope, headers=headers, timeout=16)
+                    response = session.post(self.SITE + '/api/edge/request',
+                                            json=envelope, headers=headers, timeout=timeout)
                 elif method == 'GET':
-                    response = self.session.get(self.SITE + path,
-                                                headers=headers, timeout=16)
+                    response = session.get(self.SITE + path, headers=headers, timeout=timeout)
                 else:
                     response = self.session.post(self.SITE + path, data=payload,
                                                  headers=headers, timeout=16)
@@ -671,12 +686,20 @@ class Spider(BaseSpider):
                     errors.append(str(obj.get('msg') or 'upstream API status 0'))
                     continue
                 data_obj = obj.get('data', obj)
+                if session is not self.session and edge and path == self._videos_query_path('all', 1):
+                    rows = (data_obj.get('items') or data_obj.get('list')
+                            if isinstance(data_obj, dict) else data_obj)
+                    if not isinstance(rows, list) or not rows:
+                        errors.append('empty edge catalog')
+                        continue
                 if isinstance(data_obj, dict) and data_obj:
                     self._last_error = ''
                     return data_obj
                 if isinstance(data_obj, list):
                     self._last_error = ''
                     return {'items': data_obj}
+            except requests.HTTPError as exc:
+                errors.append('HTTP %s' % getattr(exc.response, 'status_code', '?'))
             except (requests.RequestException, ValueError, TypeError) as exc:
                 errors.append(type(exc).__name__)
         self._last_error = '/'.join(errors)[:120] or 'API returned no data'
@@ -733,7 +756,19 @@ class Spider(BaseSpider):
         return '', headers
 
     def homeContent(self, filter=False):
-        tag_options = self._tag_filter_options()
+        self._ready()
+        if self._proxy_mode == 'android':
+            # Android calls homeContent and homeVideoContent sequentially. Share
+            # a single page and never wait on optional category scans at startup.
+            data = self._android_home(for_tags=True)
+            rows = data.get('items') or data.get('list') or []
+            tag_options = {}
+            for slug in ('all', '24', '25'):
+                tags = Counter(tag for row in rows if isinstance(row, dict)
+                               and self._match_category(row, slug) for tag in self._clean_tags(row))
+                tag_options[slug] = [tag for tag, _ in tags.most_common()]
+        else:
+            tag_options = self._tag_filter_options()
         sort_vals = [
             {'n': '最近更新', 'v': 'latest'},
             {'n': '當前最熱', 'v': 'hot'},
@@ -1093,7 +1128,7 @@ class Spider(BaseSpider):
 
     def _video_item(self, item):
         raw_id = item.get('id') if item.get('id') is not None else item.get('video_id')
-        n = int(item.get('episode_count') or 0)
+        n = self._catalog_int(item.get('episode_count'))
         badges = []
         rank = item.get('rank')
         if rank is not None and str(rank).isdigit() and int(rank) > 0:
@@ -1117,18 +1152,89 @@ class Spider(BaseSpider):
     def _list(self, data):
         if not isinstance(data, dict):
             data = {}
-        p = data.get('pagination') or {}
+        p = data.get('pagination') if isinstance(data.get('pagination'), dict) else {}
         raw_rows = data.get('items') or data.get('list') or []
         items = [self._video_item(x) for x in raw_rows
                  if isinstance(x, dict) and (x.get('id') is not None or x.get('video_id') is not None)]
         self._batch_convert_pics(items)
         return {'list': items,
-                'page': int(p.get('page') or 1),
-                'pagecount': int(p.get('pages') or 1),
-                'limit': int(p.get('size') or 20),
-                'total': int(p.get('total') or len(items))}
+                'page': self._catalog_int(p.get('page') or 1, 1),
+                'pagecount': self._catalog_int(p.get('pages') or 1, 1),
+                'limit': self._catalog_int(p.get('size') or 20, 20),
+                'total': self._catalog_int(p.get('total') or len(items), len(items))}
+
+    def _newest_page(self, page):
+        """Public, server-rendered latest releases. Keep its own page boundaries."""
+        path = '/newest' if page == 1 else '/newest/%d/' % page
+        response = self._index_session.get(self.SITE + path, headers={
+            'User-Agent': self.UA, 'Accept': 'text/html', 'Referer': self.SITE + '/'
+        }, timeout=(1.5, 3))
+        response.raise_for_status()
+        html = response.content.decode('utf-8', 'replace')
+        parser = _CatalogHTMLParser(None)
+        parser.feed(html)
+        parser.close()
+        rows, _ = parser.result()
+        rows = [row for row in rows if row.get('title')]
+        if not rows or (parser.page and str(parser.page) != str(page)):
+            return {}
+        pages = [int(n) for n in re.findall(r'''href=["'](?:https://huangguoai\.com)?/newest/(\d+)/?["']''', html)]
+        last = max([page] + pages)
+        total = re.search(r'共\s*([\d,]+)\s*部', html)
+        count = self._catalog_int(total[1].replace(',', '')) if total else 0
+        data = {'items': rows, 'pagination': {'page': page, 'pages': last,
+                'size': len(rows), 'total': count or len(rows) * last}}
+        return self._record_catalog_request('all', 'latest', page, 20, path, data, 'newest-html')
+
+    def _load_android_home(self, job):
+        data = {}
+        try:
+            data = self._catalog_page('all', 1)
+            rows = data.get('items') or data.get('list') or []
+            if not isinstance(rows, list) or not any(
+                    isinstance(row, dict) and (row.get('id') is not None or row.get('video_id') is not None)
+                    for row in rows):
+                data = self._newest_page(1)
+                source = 'newest'
+            else:
+                source = 'api'
+            if data:
+                with self._lock:
+                    self._html_catalog_modes[('all', 'latest')] = source
+        except Exception as exc:
+            # The Android bridge discards both results if either callback raises.
+            self._last_error = (self._last_error + '/' + type(exc).__name__).strip('/')[:120]
+            data = {}
+        job.set_result(data)
+
+    def _android_home(self, for_tags=False):
+        with self._lock:
+            job = self._home_job
+            if job is None or (job.done() and time.monotonic() - self._home_at > self.HOME_WAIT):
+                self._home_at = time.monotonic()
+                self._home_job = job = Future()
+                try:
+                    threading.Thread(target=self._load_android_home, args=(job,), daemon=True).start()
+                except RuntimeError:
+                    self._last_error = 'home worker unavailable'
+                    job.set_result({})
+            remaining = max(0, self.HOME_WAIT - (time.monotonic() - self._home_at))
+        try:
+            data = job.result(timeout=min(remaining, .75) if for_tags else remaining)
+        except FutureTimeout:
+            if not for_tags:
+                self._last_error = 'home request timed out'
+            return {}
+        if not data and not for_tags:
+            with self._lock:
+                if self._home_job is job:
+                    self._home_job = None
+        return data
 
     def homeVideoContent(self):
+        self._ready()
+        if self._proxy_mode == 'android':
+            return self._list(self._android_home())
         return self._list(self._get_json(self._videos_query_path('all', 1)))
 
     def _website_catalog(self, tid, page, sort):
@@ -1145,7 +1251,8 @@ class Spider(BaseSpider):
         path = route + (str(page) + '/' if page > 1 else '')
         headers = {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                    'Accept': 'text/html,application/xhtml+xml', 'Referer': self.SITE + '/'}
-        response = self.session.get(self.SITE + path, headers=headers, timeout=12)
+        timeout = (2, 3) if self._proxy_mode == 'android' else 12
+        response = self._index_session.get(self.SITE + path, headers=headers, timeout=timeout)
         response.raise_for_status()
         parser = _CatalogHTMLParser(sort, sort == 'original')
         parser.feed(response.text)
@@ -1164,6 +1271,7 @@ class Spider(BaseSpider):
         return self._record_catalog_request(tid,sort,page,20,path,data,'website-html')
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
+        self._ready()
         tid = str(tid)
         valid_tids = {slug for _, slug in self.CATEGORIES}
         if tid not in valid_tids:
@@ -1200,6 +1308,11 @@ class Spider(BaseSpider):
         key = (tid, sort_by)
         with self._lock:
             mode = self._html_catalog_modes.get(key)
+        if self._proxy_mode == 'android' and key == ('all', 'latest'):
+            if page == 1:
+                return self._list(self._android_home())
+            if mode == 'newest':
+                return self._list(self._newest_page(page))
         data = None
         if page == 1 or mode == 'website':
             try:
@@ -1370,6 +1483,8 @@ class Spider(BaseSpider):
         return {}
 
     def destroy(self):
+        if hasattr(self, '_index_session') and self._index_session is not self.session:
+            self._index_session.close()
         server = getattr(self, '_http_server', None)
         if server is not None:
             server.shutdown()
